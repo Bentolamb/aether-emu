@@ -21,15 +21,17 @@ You can use it for anything, it's basically a virtual smartphone.
 >[!NOTE]
 >This project is in **beta**. Features here are *proposed* features, and they might not be built yet. You can check if they're done or not with the ✅ and ❌ emojis beside them.
 
-# Features
+# Milestones
 
-- **Full Android:** Install apps, see videos (may be laggy), and much more. ❌
-
-- **APK installing:** Install APKs for apps that aren't in the Play Store. ❌
-
-- **Kernel:** Play with the Linux Shell inside of Android, in userspace ✅
-
-- **Addons:** Addons feature `Microphone Support`, `Aether Store` (Install apps normally not in the App Store), and much more. ❌
+| Milestone | Description | Status |
+|---|---|---|
+| Kernel | Linux kernel boot and initialization | ✅ |
+| Shell | Interactive Android userspace shell | ✅ |
+| System | Android system services | 🔄 |
+| Graphics | Android display and rendering | ❌ |
+| Input | Touchscreen and input handling | ❌ |
+| Applications | Running Android applications | ❌ |
+| Full Android | Complete Android environment | ❌ |
 
 # How can I use it?
 
