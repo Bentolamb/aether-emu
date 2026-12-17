@@ -29,13 +29,13 @@ You can use it for anything, it's basically a virtual smartphone.
 
 | Milestone | Description | Status |
 |---|---|---|
-| Kernel | Linux kernel boot and initialization | ✅ |
-| Shell | Interactive Android userspace shell | ✅ |
-| System | Android system services | 🔄 |
-| Graphics | Android display and rendering | ❌ |
-| Input | Touchscreen and input handling | ❌ |
-| Applications | Running Android applications | ❌ |
-| Full Android | Complete Android environment | ❌ |
+| Kernel | Linux kernel boot and initialization | ✅ Functioning |
+| Shell | Interactive Android userspace shell | ✅ Functioning |
+| System | Android system services | 🛠️ In the works |
+| Graphics | Android display and rendering | ❌ Not added |
+| Input | Touchscreen and input handling | ❌ Not added |
+| Applications | Running Android applications | ❌ Not added |
+| Full Android | Complete Android environment | ❌ Not added |
 
 </div>
 
