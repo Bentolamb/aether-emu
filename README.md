@@ -27,7 +27,7 @@ It brings a completely different system into a block-based coding language, allo
 You can use it for anything, it's basically a virtual smartphone.
 
 >[!WARNING]
->THIS PROJECT IS IN BETA. FEATURES HERE ARE *PROPOSED* FEATURES, AND THEY'RE PROBABLY NOT YET BUILT. YOU CAN CHECK WITH THE ✅ AND ❌ EMOJIS BESIDE THEM. ⚠️
+>This project is in **beta**. Features here are *proposed* features, and they might not be built yet. You can check if they're done or not with the ✅ and ❌ emojis beside them.
 
 # Features
 
