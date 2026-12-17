@@ -12,7 +12,9 @@
 
 # What is Aether?
 
-Aether is an emulator that emulates full Android inside of TurboWarp.
+AETHER is an Android emulator built entirely around TurboWarp, bringing the Android operating system into a block-based programming environment.
+
+From its Linux kernel and shell to the Android userspace and graphical interface, AETHER aims to recreate an entire Android device within TurboWarp.
 
 It brings a completely different system into a block-based coding language, allowing you to interact with an emulated Android device right in your browser.
 
