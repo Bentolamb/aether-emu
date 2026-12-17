@@ -47,7 +47,7 @@ There is currently no available release for Aether. It is still in the works.
 
 Aether follows a simple version number format:
 
-X.Y.Z
+`X.Y.Z`
 
 X is the Major version (Big updates/additions), Y is a Minor update (Small additions), and Z are Patches (Bug fixes, or other fixes).
 
