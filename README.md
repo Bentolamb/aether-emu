@@ -23,6 +23,8 @@ You can use it for anything, it's basically a virtual smartphone.
 
 # Milestones
 
+<div align="center">
+
 | Milestone | Description | Status |
 |---|---|---|
 | Kernel | Linux kernel boot and initialization | ✅ |
@@ -32,6 +34,8 @@ You can use it for anything, it's basically a virtual smartphone.
 | Input | Touchscreen and input handling | ❌ |
 | Applications | Running Android applications | ❌ |
 | Full Android | Complete Android environment | ❌ |
+
+</div>
 
 # How can I use it?
 
