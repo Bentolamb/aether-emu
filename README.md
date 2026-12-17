@@ -1,6 +1,6 @@
 <div align="center">
 
-<img width="634" height="98" alt="splash4" src="https://github.com/user-attachments/assets/102b3555-53e5-4428-8424-ae8ecebb1f21" />
+<img width="634" height="98" alt="splash4" src="https://github.com/user-attachments/assets/102b3555-53e5-4428-8424-ae8ecebb1f21"/>
 
 **An Android Emulator on TurboWarp.**
 
