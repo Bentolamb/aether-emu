@@ -29,7 +29,7 @@ You can use it for anything, it's basically a virtual smartphone.
 |---|---|---|
 | Kernel | Linux kernel boot and initialization | ✅ Functioning |
 | Shell | Interactive Android userspace shell | ✅ Functioning |
-| System | Android system services | ❌ Not added |
+| System | Android system services | 🛠️ In the works |
 | Graphics | Android display and rendering | ❌ Not added |
 | Input | Touchscreen and input handling | ❌ Not added |
 | Applications | Running Android applications | ❌ Not added |
