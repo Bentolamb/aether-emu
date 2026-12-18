@@ -28,7 +28,7 @@ You can use it for anything, it's basically a virtual smartphone.
 | Milestone | Description | Status |
 |---|---|---|
 | Kernel | Linux kernel boot and initialization | ✅ Functioning |
-| Shell | Interactive Android userspace shell | 🔧 Being fixed |
+| Shell | Interactive Android userspace shell | 🔧 Being fixed (Commands work, they just give an error) |
 | System | Android system services | ❌ Not added |
 | Graphics | Android display and rendering | ❌ Not added |
 | Input | Touchscreen and input handling | ❌ Not added |
