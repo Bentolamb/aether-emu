@@ -28,8 +28,13 @@ def build():
     args = ["em++", *FLAGS, str(src), "-o", str(out)]
     if shutil.which("em++") is None:
         if os.name == "nt" and (EMSDK_WIN / "emsdk_env.bat").exists():
-            cmd = f'call "{EMSDK_WIN}\\emsdk_env.bat" >nul && ' + subprocess.list2cmdline(args)
-            r = subprocess.run(["cmd.exe", "/c", cmd], cwd=ROOT)
+            bat = ROOT / "_build_core.bat"
+            bat.write_text('@echo off\r\ncall "%s\\emsdk_env.bat" >nul\r\n%s\r\nexit /b %%errorlevel%%\r\n'
+                           % (EMSDK_WIN, subprocess.list2cmdline(args)))
+            try:
+                r = subprocess.run(["cmd.exe", "/c", str(bat)], cwd=ROOT)
+            finally:
+                bat.unlink(missing_ok=True)
         else:
             sys.exit("em++ not found. Install emsdk (https://emscripten.org) and activate it, or put em++ on PATH.")
     else:
