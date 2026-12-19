@@ -148,26 +148,30 @@ def find_partition(f, want):
 
 def raw_rename(f, base, size):
     """Fallback: find the dirent by raw byte scan (header: inode u32, rec_len u16, name_len u8, type u8)."""
-    hits, pos, tail = 0, 0, len(HASH_NAME) + 8
+    hits, already, pos, tail = 0, 0, 0, len(HASH_NAME) + 8
+    DONE_NAME = HASH_NAME[:-1] + b"X"
     CH = 64 << 20
     prev = b""
     while pos < size:
         f.seek(base + pos); buf = f.read(min(CH, size - pos))
         data = prev + buf; off0 = pos - len(prev)
-        i = 0
-        while True:
-            i = data.find(HASH_NAME, i)
-            if i < 0: break
-            if i >= 8:
-                inum, rl, nl, ft = struct.unpack_from("<IHBB", data, i - 8)
-                if inum and nl == len(HASH_NAME) and rl >= 8 + nl:
-                    f.seek(base + off0 + i + len(HASH_NAME) - 1); f.write(b"X"); hits += 1
-            i += 1
+        for needle, is_new in ((HASH_NAME, False), (DONE_NAME, True)):
+            i = 0
+            while True:
+                i = data.find(needle, i)
+                if i < 0: break
+                if i >= 8 and (off0 + i) >= 0:
+                    inum, rl, nl, ft = struct.unpack_from("<IHBB", data, i - 8)
+                    if inum and nl == len(needle) and rl >= 8 + nl:
+                        if is_new: already += 1
+                        else:
+                            f.seek(base + off0 + i + len(HASH_NAME) - 1); f.write(b"X"); hits += 1
+                i += 1
         prev = data[-tail:] if len(data) > tail else data
         pos += len(buf)
         f.seek(0, 1)
     f.flush()
-    return hits
+    return hits, already
 
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
@@ -216,10 +220,30 @@ def main():
                 print("directory walk failed: %s" % e)
             if not renamed:
                 print("directory walk did not find it (sha256 entries seen: %s); scanning the partition..." % (seen or "none"))
-                hits = raw_rename(f, base, size)
-                print("raw scan: renamed %d directory entr%s" % (hits, "y" if hits == 1 else "ies"))
-                if hits == 0: print("WARNING: could not find the product sha256 entry; send me this output")
+                hits, already = raw_rename(f, base, size)
+                print("raw scan: renamed %d, already renamed %d" % (hits, already))
+                if hits + already == 0: print("WARNING: could not find the product sha256 entry; send me this output")
         f.flush()
+        verify(fs, with_product)
+
+def verify(fs, with_product):
+    """Re-read /etc/selinux as one linear byte stream (independent of dir_entries) and report."""
+    try:
+        ino = fs.inode(fs.lookup("/etc/selinux")); data = fs.read(ino)
+        names = []
+        for b in range(0, len(data), fs.bs):
+            blk = data[b:b + fs.bs]; p = 0
+            while p + 8 <= len(blk):
+                inum, rl, nl, _ = struct.unpack_from("<IHBB", blk, p)
+                if rl < 8: break
+                if inum and nl: names.append(blk[p + 8:p + 8 + nl].decode(errors="replace"))
+                p += rl
+        prod = [n for n in names if "product_sepolicy" in n]
+        print("verify: product policy entries now: %s" % (prod or "none visible"))
+        if not with_product and any(n.endswith("sha256") for n in prod):
+            print("WARNING: the product sha256 entry is still visible to init; send me this output")
+    except Exception as e:
+        print("verify skipped: %s" % e)
 
 if __name__ == "__main__":
     main()
