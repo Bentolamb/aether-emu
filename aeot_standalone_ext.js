@@ -66,6 +66,42 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB2AIzYAF+AGABfgF+YAF/AGAAAGADfn5+AX5gAX4Bf
     return e instanceof TypeError && /BigInt/i.test(String((e && e.message) || e));
   }
 
+
+  // Read what RAM the guest DTB expects: end of /memory* and any pmem-region node (physical addresses).
+  // Returns {memEnd, pmemEnd} (0 when absent). Minimal FDT walker; #address-cells/#size-cells default 2/2.
+  function fdtRamNeeds(buf) {
+    const dv = new DataView(buf), u8 = new Uint8Array(buf);
+    if (dv.getUint32(0, false) !== 0xd00dfeed) throw new Error("DTB: bad magic");
+    const offStruct = dv.getUint32(8, false), offStrings = dv.getUint32(12, false);
+    const dec = new TextDecoder();
+    const cstr = (o) => { let e = o; while (u8[e] !== 0) e++; return dec.decode(u8.subarray(o, e)); };
+    const rd = (o, cells) => { let v = 0n; for (let i = 0; i < cells; i++) v = (v << 32n) | BigInt(dv.getUint32(o + 4 * i, false)); return v; };
+    let p = offStruct, depth = 0, addrCells = 2, sizeCells = 2;
+    const stack = []; let memEnd = 0n, pmemEnd = 0n;
+    for (;;) {
+      const tok = dv.getUint32(p, false); p += 4;
+      if (tok === 1) { const nm = cstr(p); p = (p + nm.length + 1 + 3) & ~3; stack.push(nm); depth++; }
+      else if (tok === 2) { stack.pop(); depth--; }
+      else if (tok === 3) {
+        const len = dv.getUint32(p, false), nameOff = dv.getUint32(p + 4, false); p += 8;
+        const pn = cstr(offStrings + nameOff), cur = stack[stack.length - 1] || "";
+        if (depth === 1) {
+          if (pn === "#address-cells") addrCells = dv.getUint32(p, false);
+          if (pn === "#size-cells") sizeCells = dv.getUint32(p, false);
+        }
+        if (pn === "reg" && len >= (addrCells + sizeCells) * 4 && (cur.startsWith("memory") || cur.startsWith("pmem"))) {
+          const stride = (addrCells + sizeCells) * 4;
+          for (let o = 0; o + stride <= len; o += stride) {
+            const end = rd(p + o, addrCells) + rd(p + o + addrCells * 4, sizeCells);
+            if (cur.startsWith("memory")) { if (end > memEnd) memEnd = end; } else if (end > pmemEnd) pmemEnd = end;
+          }
+        }
+        p = (p + len + 3) & ~3;
+      } else if (tok === 4) { /* nop */ } else if (tok === 9) break; else throw new Error("DTB: bad token " + tok);
+    }
+    return { memEnd: Number(memEnd), pmemEnd: Number(pmemEnd) };
+  }
+
   function findScratchList(name) {
     try {
       const runtime = Scratch.vm && Scratch.vm.runtime;
@@ -470,6 +506,12 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB2AIzYAF+AGABfgF+YAF/AGAAAGADfn5+AX5gAX4Bf
         bump(0x48000000, Number(this.picked.dtb.size || 0));
         if (this.picked.initrd) bump(0x49000000, Number(this.picked.initrd.size || 0));
         if (this.picked.disk) bump(0x60000000, Number(this.picked.disk.size || 0));
+        // RAM must also cover everything the DTB declares, whether or not a file for it was selected.
+        const needs = fdtRamNeeds(await this.picked.dtb.arrayBuffer());
+        if (needs.pmemEnd && !this.picked.disk) {
+          throw new Error("This DTB declares a disk at 0x60000000 but no disk.bin was selected (use the 'select disk.bin' block or pick it together with the other files)");
+        }
+        maxEnd = Math.max(maxEnd, needs.memEnd, needs.pmemEnd);
         const ramBytes = Math.max(0x10000000, Math.ceil((maxEnd - 0x40000000) / 0x1000) * 0x1000);
         const ramRc = this._callSetRamSize(ramBytes);
         if (ramRc !== 0) throw new Error("aeot_set_ram_size(" + ramBytes + ") rc=" + ramRc);
