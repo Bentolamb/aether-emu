@@ -146,6 +146,29 @@ def find_partition(f, want):
             return s * 512, (l - s + 1) * 512
     raise ValueError("partition %s not found" % want)
 
+def raw_rename(f, base, size):
+    """Fallback: find the dirent by raw byte scan (header: inode u32, rec_len u16, name_len u8, type u8)."""
+    hits, pos, tail = 0, 0, len(HASH_NAME) + 8
+    CH = 64 << 20
+    prev = b""
+    while pos < size:
+        f.seek(base + pos); buf = f.read(min(CH, size - pos))
+        data = prev + buf; off0 = pos - len(prev)
+        i = 0
+        while True:
+            i = data.find(HASH_NAME, i)
+            if i < 0: break
+            if i >= 8:
+                inum, rl, nl, ft = struct.unpack_from("<IHBB", data, i - 8)
+                if inum and nl == len(HASH_NAME) and rl >= 8 + nl:
+                    f.seek(base + off0 + i + len(HASH_NAME) - 1); f.write(b"X"); hits += 1
+            i += 1
+        prev = data[-tail:] if len(data) > tail else data
+        pos += len(buf)
+        f.seek(0, 1)
+    f.flush()
+    return hits
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     if not args: sys.exit(__doc__)
@@ -178,15 +201,24 @@ def main():
         if with_product:
             print("--with-product: leaving the product sepolicy hash alone")
         else:
-            sel = fs.inode(fs.lookup("/etc/selinux"))
-            done = False
-            for nm, inum, off in fs.dir_entries(sel):
-                if nm == HASH_NAME:
-                    fs.wr(off + len(nm) - 1, b"X"); done = True
-                    print("renamed precompiled product sha256 entry (…sha25X)")
-                elif nm == HASH_NAME[:-1] + b"X":
-                    done = True; print("product sha256 entry already renamed")
-            if not done: print("WARNING: product sha256 entry not found in /etc/selinux")
+            renamed = False
+            seen = []
+            try:
+                sel = fs.inode(fs.lookup("/etc/selinux"))
+                for nm, inum, off in fs.dir_entries(sel):
+                    if b"sha256" in nm: seen.append(nm.decode(errors="replace"))
+                    if nm == HASH_NAME:
+                        fs.wr(off + len(nm) - 1, b"X"); renamed = True
+                        print("renamed precompiled product sha256 entry (...sha25X)")
+                    elif nm == HASH_NAME[:-1] + b"X":
+                        renamed = True; print("product sha256 entry already renamed")
+            except Exception as e:
+                print("directory walk failed: %s" % e)
+            if not renamed:
+                print("directory walk did not find it (sha256 entries seen: %s); scanning the partition..." % (seen or "none"))
+                hits = raw_rename(f, base, size)
+                print("raw scan: renamed %d directory entr%s" % (hits, "y" if hits == 1 else "ies"))
+                if hits == 0: print("WARNING: could not find the product sha256 entry; send me this output")
         f.flush()
 
 if __name__ == "__main__":
