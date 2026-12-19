@@ -19,7 +19,7 @@ static const char* DTB_PATH =
     R"(C:\Users\bento\Downloads\Pixel_Tablet_Image_(tangorpro)\tangorpro\tangorpro-files\aeot_extracted\virt\aeot_virt.dtb)";
 
 static constexpr uint64_t RAM_BASE = 0x40000000ULL;
-static constexpr uint64_t RAM_SIZE = 0xC8000000ULL;  // 3.125 GiB: 512 MB guest RAM + pmem disk at 0x60000000 (see tools/build_disk.py); needs wasm64
+static constexpr uint64_t RAM_SIZE = 0x10000000ULL;  // 256 MB
 static constexpr uint64_t RAM_END  = RAM_BASE + RAM_SIZE;
 static constexpr uint64_t DTB_ADDR = 0x48000000ULL;
 
