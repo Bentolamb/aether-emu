@@ -138,10 +138,11 @@ static bool saw_el0 = false;
 static std::deque<uint8_t> uart_rx_fifo;
 static uint32_t uart_ris = 0, uart_imsc = 0;
 static bool uart_irq_active = false;
+static bool uart_gic_enabled = false; // GICD_ISENABLER1 bit 1 (INTID 33)
 static constexpr uint32_t UART_INTID = 33U;
 
 static inline bool uart_irq_pending() {
-    return !uart_irq_active && ((uart_ris & uart_imsc) != 0U);
+    return uart_gic_enabled && !uart_irq_active && ((uart_ris & uart_imsc) != 0U);
 }
 
 static inline void uart_poll_stdin() {
@@ -476,8 +477,8 @@ static void mem_write(uint64_t va, uint64_t val, uint32_t nb, uint32_t eff_el = 
         uint64_t off = pa - GICD_BASE;
         if (off == 0x100) gicd_isenabler0 |= static_cast<uint32_t>(val);
         else if (off == 0x180) gicd_isenabler0 &= ~static_cast<uint32_t>(val);
-        else if (off == 0x104) { if (val & 2ULL) gicd_isenabler0 |= (1U << 1); }
-        else if (off == 0x184) { if (val & 2ULL) gicd_isenabler0 &= ~(1U << 1); }
+        else if (off == 0x104) { if (val & 2ULL) { gicd_isenabler0 |= (1U << 1); uart_gic_enabled = true; } }
+        else if (off == 0x184) { if (val & 2ULL) { gicd_isenabler0 &= ~(1U << 1); uart_gic_enabled = false; } }
         else gicd_regs[(off >> 2) & 0x3FFF] = static_cast<uint32_t>(val);
         return;
     }
@@ -1254,7 +1255,7 @@ void aeot_init(uint64_t max_steps) {
     std::memset(vregs, 0, sizeof(vregs));
     uart_rx_fifo.clear();
     wasm_tx_buf.clear();
-    uart_ris = 0; uart_imsc = 0; uart_irq_active = false;
+    uart_ris = 0; uart_imsc = 0; uart_irq_active = false; uart_gic_enabled = false;
     gicd_isenabler0 = 0; uart_bytes = 0; steps = 0;
     sp_el0 = 0; sp_el1 = 0; spsel = 1; cur_el = 1;
     fn = fz = fc = fv = 0; daif = 0x3C0ULL; mmu_on = false;
