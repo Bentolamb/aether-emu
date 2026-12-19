@@ -39,6 +39,129 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB/gElYAF/AGABfwF/YAN/f38Bf2AAAGACf38AYAABf
     return e instanceof TypeError && /BigInt/i.test(String((e && e.message) || e));
   }
 
+
+  // ---- BEGIN SOURCES ----
+  const CHUNK = 4 * 1024 * 1024;
+  const DISK_BASE = 0x60000000; // must match tools/build_disk.py
+
+  // A byte source streams its content in order: forEachChunk(async (u8, offset) => ...).
+  // Nothing is ever held whole in memory, so multi-GB disks are fine.
+  class FileSource {
+    constructor(file, name) { this.file = file; this.name = name || file.name; this.size = file.size; }
+    async forEachChunk(fn) {
+      for (let off = 0; off < this.size; off += CHUNK) {
+        const end = Math.min(off + CHUNK, this.size);
+        await fn(new Uint8Array(await this.file.slice(off, end).arrayBuffer()), off);
+      }
+    }
+  }
+
+  class ZipEntrySource {
+    constructor(file, e) { this.file = file; this.e = e; this.name = e.name; this.size = e.size; }
+    async _dataStart() {
+      const e = this.e;
+      const h = new DataView(await this.file.slice(e.lho, e.lho + 30).arrayBuffer());
+      if (h.getUint32(0, true) !== 0x04034b50) throw new Error("Bad ZIP local header for " + e.name);
+      return e.lho + 30 + h.getUint16(26, true) + h.getUint16(28, true);
+    }
+    async forEachChunk(fn) {
+      const e = this.e;
+      const start = await this._dataStart();
+      if (e.method === 0) {
+        for (let off = 0; off < e.size; off += CHUNK) {
+          const end = Math.min(off + CHUNK, e.size);
+          await fn(new Uint8Array(await this.file.slice(start + off, start + end).arrayBuffer()), off);
+        }
+      } else if (e.method === 8) {
+        if (typeof DecompressionStream !== "function") throw new Error("This browser has no DecompressionStream; store the ZIP uncompressed");
+        const rs = this.file.slice(start, start + e.csize).stream().pipeThrough(new DecompressionStream("deflate-raw"));
+        const reader = rs.getReader();
+        let off = 0;
+        for (;;) {
+          const r = await reader.read();
+          if (r.done) break;
+          await fn(r.value, off);
+          off += r.value.length;
+        }
+        if (off !== e.size) throw new Error("ZIP entry " + e.name + " inflated to " + off + " B, expected " + e.size);
+      } else {
+        throw new Error("ZIP entry " + e.name + ": unsupported compression method " + e.method + " (use store or deflate)");
+      }
+    }
+  }
+
+  async function readZipEntries(file) {
+    const size = file.size;
+    const tailLen = Math.min(size, 65535 + 22 + 20);
+    const tail = new DataView(await file.slice(size - tailLen, size).arrayBuffer());
+    let eocd = -1;
+    for (let i = tailLen - 22; i >= 0; i--) {
+      if (tail.getUint32(i, true) === 0x06054b50) { eocd = i; break; }
+    }
+    if (eocd < 0) throw new Error(file.name + " is not a ZIP file");
+    let count = tail.getUint16(eocd + 10, true);
+    let cdSize = tail.getUint32(eocd + 12, true);
+    let cdOff = tail.getUint32(eocd + 16, true);
+    if (count === 0xffff || cdSize === 0xffffffff || cdOff === 0xffffffff) {
+      const loc = eocd - 20;
+      if (loc < 0 || tail.getUint32(loc, true) !== 0x07064b50) throw new Error("ZIP64 locator missing in " + file.name);
+      const z64 = Number(tail.getBigUint64(loc + 8, true));
+      const z = new DataView(await file.slice(z64, z64 + 56).arrayBuffer());
+      if (z.getUint32(0, true) !== 0x06064b50) throw new Error("ZIP64 end record missing in " + file.name);
+      count = Number(z.getBigUint64(32, true));
+      cdSize = Number(z.getBigUint64(40, true));
+      cdOff = Number(z.getBigUint64(48, true));
+    }
+    const cd = new DataView(await file.slice(cdOff, cdOff + cdSize).arrayBuffer());
+    const u8 = new Uint8Array(cd.buffer);
+    const dec = new TextDecoder("utf-8");
+    const out = [];
+    let p = 0;
+    for (let n = 0; n < count && p + 46 <= cdSize; n++) {
+      if (cd.getUint32(p, true) !== 0x02014b50) throw new Error("Corrupt ZIP directory in " + file.name);
+      const flags = cd.getUint16(p + 8, true);
+      const method = cd.getUint16(p + 10, true);
+      let csize = cd.getUint32(p + 20, true);
+      let usize = cd.getUint32(p + 24, true);
+      const nameLen = cd.getUint16(p + 28, true);
+      const extraLen = cd.getUint16(p + 30, true);
+      const commentLen = cd.getUint16(p + 32, true);
+      let lho = cd.getUint32(p + 42, true);
+      const name = dec.decode(u8.subarray(p + 46, p + 46 + nameLen));
+      let q = p + 46 + nameLen;
+      const qEnd = q + extraLen;
+      while (q + 4 <= qEnd) {
+        const id = cd.getUint16(q, true), len = cd.getUint16(q + 2, true);
+        if (id === 0x0001) {
+          let r = q + 4;
+          if (usize === 0xffffffff) { usize = Number(cd.getBigUint64(r, true)); r += 8; }
+          if (csize === 0xffffffff) { csize = Number(cd.getBigUint64(r, true)); r += 8; }
+          if (lho === 0xffffffff) { lho = Number(cd.getBigUint64(r, true)); r += 8; }
+        }
+        q += 4 + len;
+      }
+      out.push({ name, method, csize, size: usize, lho, encrypted: (flags & 1) !== 0 });
+      p += 46 + nameLen + extraLen + commentLen;
+    }
+    return out;
+  }
+
+  // Which boot input is this file? Returns [slot, score] or null. Higher score wins.
+  function classifyName(name) {
+    const norm = String(name).replace(/\\/g, "/");
+    if (/(^|\/)__macosx\//i.test(norm)) return null;
+    const base = norm.split("/").pop().toLowerCase();
+    if (!base || base.endsWith(".zip")) return null;
+    if (base === "disk.bin" || /(^|[-_.])disk\.(bin|img)$/.test(base)) return ["disk", 2];
+    if (base.endsWith(".dtb")) return ["dtb", base === "aether.dtb" ? 2 : 1];
+    if (base.endsWith(".cpio")) return ["initrd", base === "initrd.cpio" ? 2 : 1];
+    if (base.includes("initrd")) return ["initrd", 0];
+    if (base === "image") return ["image", 2];
+    if (base.includes("image") && !/\.(js|wasm|sb3|py|exe|img|png|jpe?g|gif|txt|md|json)$/.test(base)) return ["image", 1];
+    return null;
+  }
+  // ---- END SOURCES ----
+
   function findScratchList(name) {
     try {
       const runtime = Scratch.vm && Scratch.vm.runtime;
@@ -82,7 +205,7 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB/gElYAF/AGABfwF/YAN/f38Bf2AAAGACf38AYAABf
       this.byteQueue = [];
       this.prevSteps = -1;
       this.stalledTicks = 0;
-      this.picked = { image: null, dtb: null, initrd: null };
+      this.picked = { image: null, dtb: null, initrd: null, disk: null };
     }
 
     setSplash(args) {
@@ -162,13 +285,33 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB/gElYAF/AGABfwF/YAN/f38Bf2AAAGACf38AYAABf
       this.dirty = true;
     }
 
+    // Pointers are Numbers in a wasm32 core and BigInts at the ABI in a wasm64 core.
+    _P(v) { return this._w64 ? BigInt(v) : v; }
+
+    _malloc(n) {
+      let r;
+      try { r = this.core._malloc(this._w64 ? BigInt(n) : n); }
+      catch (e) {
+        if (!isBigIntErr(e)) throw e;
+        this._w64 = true;
+        r = this.core._malloc(BigInt(n));
+      }
+      if (typeof r === "bigint") this._w64 = true;
+      return Number(r);
+    }
+
+    _free(ptr) {
+      if (!ptr) return;
+      this.core._free(this._P(ptr));
+    }
+
     _drainUart() {
       if (!this.ready || !this.core || !this._uartBufPtr) return;
       const cap = 4096;
       const outputBuffer = findScratchList("Terminal.outputBuffer");
       for (let round = 0; round < 32; round++) {
         // Exact C signature: uint32_t aeot_uart_pop(uint8_t* out, uint32_t max_len)
-        const n = Number(this.core._aeot_uart_pop(this._uartBufPtr, cap)) >>> 0;
+        const n = Number(this.core._aeot_uart_pop(this._P(this._uartBufPtr), cap)) >>> 0;
         if (!n) break;
         const heap = this.core.HEAPU8;
         const count = Math.min(n, cap);
@@ -183,14 +326,14 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB/gElYAF/AGABfwF/YAN/f38Bf2AAAGACf38AYAABf
 
     _pushBytes(bytes) {
       if (!this.ready || !this.core || !bytes.length) return;
-      const ptr = this.core._malloc(bytes.length);
+      const ptr = this._malloc(bytes.length);
       if (!ptr) return;
       try {
         this.core.HEAPU8.set(bytes, ptr);
         // Exact C signature: void aeot_uart_push(const uint8_t* data, uint32_t len)
-        this.core._aeot_uart_push(ptr, bytes.length);
+        this.core._aeot_uart_push(this._P(ptr), bytes.length);
       } finally {
-        this.core._free(ptr);
+        this._free(ptr);
       }
     }
 
@@ -205,7 +348,7 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB/gElYAF/AGABfwF/YAN/f38Bf2AAAGACf38AYAABf
 
     _coreReason() {
       if (typeof this.core._aeot_last_error === "function" && typeof this.core.UTF8ToString === "function") {
-        const ptr = this.core._aeot_last_error();
+        const ptr = Number(this.core._aeot_last_error());
         if (ptr) return String(this.core.UTF8ToString(ptr) || "");
       }
       return "";
@@ -218,11 +361,15 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB/gElYAF/AGABfwF/YAN/f38Bf2AAAGACf38AYAABf
 
     _callLoadBlob(kind, ptr, len, paddr) {
       // Exact C signature: int aeot_load_blob(uint32_t kind, const uint8_t* data, uint32_t len, uint64_t paddr)
+      const fn = this.core._aeot_load_blob;
+      const P = this._P(ptr);
+      if (this._paddrBig) return Number(fn(kind, P, len, BigInt(paddr)));
       try {
-        return Number(this.core._aeot_load_blob(kind, ptr, len, paddr));
+        return Number(fn(kind, P, len, paddr));
       } catch (e) {
         if (!isBigIntErr(e)) throw e;
-        return Number(this.core._aeot_load_blob(kind, ptr, len, BigInt(paddr)));
+        this._paddrBig = true;
+        return Number(fn(kind, P, len, BigInt(paddr)));
       }
     }
 
@@ -231,38 +378,77 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB/gElYAF/AGABfwF/YAN/f38Bf2AAAGACf38AYAABf
       catch (e) { if (isBigIntErr(e)) return Number(this.core._aeot_step(BigInt(budget))); throw e; }
     }
 
-    _writeBytesAt(kind, bytes, baseAddr) {
-      if (!bytes.length) throw new Error("Empty boot blob for kind=" + kind);
-      const CHUNK = 4 * 1024 * 1024;
-      const bufLen = Math.min(bytes.length, CHUNK);
-      const ptr = this.core._malloc(bufLen);
-      if (!ptr) throw new Error("_malloc failed for " + bufLen + " bytes");
+    // Stream a byte source into guest physical memory at baseAddr.
+    async _loadSource(kind, src, baseAddr, label) {
+      if (!src.size) throw new Error("Empty boot blob: " + src.name);
+      const ptr = this._malloc(Math.min(src.size, CHUNK));
+      if (!ptr) throw new Error("_malloc failed for " + Math.min(src.size, CHUNK) + " bytes");
+      let done = 0, lastYield = 0;
       try {
-        for (let off = 0; off < bytes.length; off += CHUNK) {
-          const end = Math.min(off + CHUNK, bytes.length);
-          const len = end - off;
-          const heap = this.core.HEAPU8;
-          if (!heap || ptr + len > heap.byteLength) {
-            throw new Error("HEAPU8 out of bounds (" + len + " B @ " + ptr + ")");
+        await src.forEachChunk(async (u8, off) => {
+          for (let p = 0; p < u8.length; p += CHUNK) {
+            const len = Math.min(CHUNK, u8.length - p);
+            const heap = this.core.HEAPU8;
+            if (!heap || ptr + len > heap.byteLength) throw new Error("HEAPU8 out of bounds (" + len + " B @ " + ptr + ")");
+            heap.set(u8.subarray(p, p + len), ptr);
+            const target = baseAddr + off + p;
+            const rc = this._callLoadBlob(kind, ptr, len, target);
+            if (rc !== 0) {
+              throw new Error("aeot_load_blob rc=" + rc + " (" + src.name + " @ 0x" + target.toString(16) + ")"
+                + (rc === -2 ? " - does not fit in core RAM_SIZE; rebuild the core with a bigger RAM_SIZE" : ""));
+            }
           }
-          heap.set(bytes.subarray(off, end), ptr);
-          const target = (baseAddr >>> 0) + off;
-          const rc = this._callLoadBlob(kind, ptr, len, target);
-          if (rc !== 0) {
-            throw new Error("aeot_load_blob rc=" + rc + " (kind=" + kind + " @ 0x" + target.toString(16) + ")");
+          done = off + u8.length;
+          if (src.size > 64 * 1024 * 1024) {
+            this.status = label + " " + Math.floor(done * 100 / src.size) + "%";
+            if (done - lastYield >= 64 * 1024 * 1024) {
+              lastYield = done;
+              await new Promise((r) => setTimeout(r, 0));
+            }
           }
-        }
+        });
+        if (done !== src.size) throw new Error(src.name + ": read " + done + " of " + src.size + " bytes");
       } finally {
-        this.core._free(ptr);
+        this._free(ptr);
       }
     }
 
-    _storePickedFiles(files) {
+    async _storePickedFiles(files) {
+      const consider = (name, src) => {
+        const c = classifyName(name);
+        if (!c) return;
+        const [slot, score] = c;
+        const cur = this.picked[slot];
+        if (!cur || score >= (cur.score || 0)) { src.score = score; this.picked[slot] = src; }
+      };
       for (const f of files) {
-        const n = f.name.toLowerCase();
-        if (n === "aeot_virt_sh.dtb" || n.endsWith(".dtb")) this.picked.dtb = f;
-        else if (n === "merged_initrd.cpio" || n.endsWith(".cpio") || n.includes("initrd")) this.picked.initrd = f;
-        else if (n === "image" || (n.includes("image") && !/\.(js|wasm|sb3|py|exe)$/i.test(n))) this.picked.image = f;
+        if (/\.zip$/i.test(f.name)) {
+          this.status = "Reading " + f.name + "...";
+          const entries = await readZipEntries(f);
+          for (const e of entries) {
+            if (e.name.endsWith("/")) continue;
+            if (!classifyName(e.name)) continue;
+            if (e.encrypted) throw new Error("Encrypted ZIP entries are not supported: " + e.name);
+            consider(e.name, new ZipEntrySource(f, e));
+          }
+        } else {
+          consider(f.name, new FileSource(f));
+        }
+      }
+    }
+
+    // Pick files and/or ZIPs without starting (add more later, e.g. the disk).
+    async addBootFiles() {
+      try {
+        this.status = "Select files or .zip (Image, .dtb, .cpio, disk.bin)";
+        const files = await pickFiles("", true);
+        if (!files.length) { this.status = "Cancelled"; return; }
+        await this._storePickedFiles(files);
+        const have = ["image", "dtb", "initrd", "disk"].filter((k) => this.picked[k]);
+        this.status = "Loaded: " + (have.join(", ") || "nothing recognised");
+      } catch (err) {
+        this.lastError = err && err.message ? err.message : String(err);
+        this.status = "ERR: " + this.lastError.slice(0, 140);
       }
     }
 
@@ -272,10 +458,10 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB/gElYAF/AGABfwF/YAN/f38Bf2AAAGACf38AYAABf
       this._resetTerminal();
       try {
         if (!(this.picked.image && this.picked.dtb)) {
-          this.status = "Select: Image, .dtb, .cpio";
+          this.status = "Select: Image, .dtb, .cpio, disk.bin (or a .zip with them)";
           const files = await pickFiles("", true);
           if (!files.length) { this.status = "Cancelled — click Green Flag"; return; }
-          this._storePickedFiles(files);
+          await this._storePickedFiles(files);
         }
 
         const missing = [];
@@ -331,7 +517,7 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB/gElYAF/AGABfwF/YAN/f38Bf2AAAGACf38AYAABf
           ];
           const absent = required.filter((k) => typeof this.core[k] !== "function");
           if (absent.length) throw new Error("Missing exports: " + absent.join(", "));
-          this._uartBufPtr = this.core._malloc(4096);
+          this._uartBufPtr = this._malloc(4096);
           if (!this._uartBufPtr) throw new Error("_malloc(4096) failed for UART buffer");
           this.ready = true;
         }
@@ -340,17 +526,19 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB/gElYAF/AGABfwF/YAN/f38Bf2AAAGACf38AYAABf
         this._callInit(0);
 
         this.status = "3/5 Loading Image @ 0x40000000...";
-        const imgBytes = new Uint8Array(await this.picked.image.arrayBuffer());
-        this._writeBytesAt(0, imgBytes, 0x40000000);
+        await this._loadSource(0, this.picked.image, 0x40000000, "Image");
 
         this.status = "4/5 Loading DTB @ 0x48000000...";
-        const dtbBytes = new Uint8Array(await this.picked.dtb.arrayBuffer());
-        this._writeBytesAt(1, dtbBytes, 0x48000000);
+        await this._loadSource(1, this.picked.dtb, 0x48000000, "DTB");
 
         if (this.picked.initrd) {
           this.status = "5/5 Loading initrd @ 0x49000000...";
-          const rdBytes = new Uint8Array(await this.picked.initrd.arrayBuffer());
-          this._writeBytesAt(2, rdBytes, 0x49000000);
+          await this._loadSource(2, this.picked.initrd, 0x49000000, "initrd");
+        }
+
+        if (this.picked.disk) {
+          this.status = "Loading disk @ 0x60000000...";
+          await this._loadSource(3, this.picked.disk, DISK_BASE, "Disk");
         }
 
         this.splashScreen = false;
@@ -366,12 +554,14 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB/gElYAF/AGABfwF/YAN/f38Bf2AAAGACf38AYAABf
 
     resetFiles() {
       if (this.core && this._uartBufPtr) {
-        try { this.core._free(this._uartBufPtr); } catch (_) {}
+        try { this._free(this._uartBufPtr); } catch (_) {}
       }
       this._uartBufPtr = 0;
-      this.picked = { image: null, dtb: null, initrd: null };
+      this.picked = { image: null, dtb: null, initrd: null, disk: null };
       this.ready = false;
       this.core = null;
+      this._w64 = false;
+      this._paddrBig = false;
       this._resetTerminal();
       this.status = "Reset — click Green Flag";
     }
@@ -451,6 +641,7 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB/gElYAF/AGABfwF/YAN/f38Bf2AAAGACf38AYAABf
         name: "AEoT Standalone",
         blocks: [
           { opcode: "pickAndBootAll", blockType: Scratch.BlockType.COMMAND, text: "select boot files & start" },
+          { opcode: "addBootFiles", blockType: Scratch.BlockType.COMMAND, text: "add boot files or .zip" },
           { opcode: "resetFiles", blockType: Scratch.BlockType.COMMAND, text: "reset loaded files & core" },
           { opcode: "setSplash", blockType: Scratch.BlockType.COMMAND, text: "set splash screen? to [VAL]", arguments: { VAL: { type: Scratch.ArgumentType.STRING, defaultValue: "false" } } },
           { opcode: "getSplash", blockType: Scratch.BlockType.REPORTER, text: "splash screen?" },
