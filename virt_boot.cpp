@@ -19,7 +19,11 @@ static const char* DTB_PATH =
     R"(C:\Users\bento\Downloads\Pixel_Tablet_Image_(tangorpro)\tangorpro\tangorpro-files\aeot_extracted\virt\aeot_virt.dtb)";
 
 static constexpr uint64_t RAM_BASE = 0x40000000ULL;
-static constexpr uint64_t RAM_SIZE = 0x10000000ULL;  // 256 MB
+// Override at build time: -DAEOT_RAM_SIZE=0xC8000000ULL (512 MB guest RAM + pmem disk, see tools/build_disk.py)
+#ifndef AEOT_RAM_SIZE
+#define AEOT_RAM_SIZE 0x10000000ULL  // 256 MB
+#endif
+static constexpr uint64_t RAM_SIZE = AEOT_RAM_SIZE;
 static constexpr uint64_t RAM_END  = RAM_BASE + RAM_SIZE;
 static constexpr uint64_t DTB_ADDR = 0x48000000ULL;
 
