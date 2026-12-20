@@ -6,7 +6,7 @@
 Pure Python (reuses the ext4 reader from patch_vendor.py, so keep both files in the same folder).
 Nothing in disk.bin is modified.
 """
-import os, sys, zipfile
+import os, struct, sys, zipfile
 here = os.path.dirname(os.path.abspath(__file__))
 src = open(os.path.join(here, "patch_vendor.py"), encoding="utf-8").read()
 ns = {}
@@ -14,14 +14,16 @@ exec(src[:src.index("def main")], ns)
 Ext4, find_partition = ns["Ext4"], ns["find_partition"]
 
 WANT = {  # partition -> directories (walked recursively)
-    "system_a": ["/etc/init", "/etc/vintf"],
+    "system_a": ["/system/etc/init", "/system/etc/vintf", "/etc/init", "/etc/vintf"],
     "system_ext_a": ["/etc/init", "/etc/vintf"],
     "vendor_a": ["/etc/init", "/etc/vintf"],
 }
 
 def walk(fs, ino_num, prefix, out, depth=0):
     if depth > 6: return
-    for nm, inum, _ in fs.dir_entries(fs.inode(ino_num)):
+    try: entries = list(fs.dir_entries(fs.inode(ino_num)))
+    except (ValueError, struct.error): return
+    for nm, inum, _ in entries:
         name = nm.decode(errors="replace")
         if name in (".", ".."): continue
         node = fs.inode(inum); mode = node["mode"] & 0xF000
@@ -41,10 +43,14 @@ def main():
             fs = Ext4(f, base)
             for d in dirs:
                 try: cur = fs.lookup(d)
-                except FileNotFoundError: continue
-                files = {}; walk(fs, cur, d, files)
+                except (FileNotFoundError, ValueError): continue
+                files = {}
+                try: walk(fs, cur, d, files)
+                except (ValueError, FileNotFoundError, struct.error): continue
                 for p, data in files.items():
-                    z.writestr(part.replace("_a", "") + p, data); n += 1
+                    if p.startswith("/system/") and part == "system_a": p = p[len("/system"):]
+                    name = part.replace("_a", "") + p
+                    if name not in z.namelist(): z.writestr(name, data); n += 1
             print(part, "ok")
     print("wrote aether_rc.zip with", n, "files")
 main()
