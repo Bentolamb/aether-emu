@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Fix SELinux labels for the Aether disk nodes, IN PLACE inside disk.bin (pure Python).
+"""Label the Aether disk NODES (/dev/block/pmem0pN), IN PLACE inside disk.bin (pure Python).
 
-  python patch_selabels.py out/disk.bin [--dry-run]
+  python patch_selabels.py out/disk.bin [--dry-run]      # patch
+  python patch_selabels.py out/disk.bin --dump           # write selabels_dump.txt (read-only)
 
-Pixel's vendor_file_contexts labels /dev/block/platform/14700000\\.ufs/by-name/<part> (misc ->
-misc_block_device, userdata -> userdata_block_device, ...). Our disk is /dev/block/platform/
-60000000.pmem/..., so every partition gets the generic block_device label and HALs (boot control,
-vold checkpoint) are denied -> vold blocks post-fs-data. We rewrite those lines in vendor_a:
-  14700000\\.ufs  ->  60000000\\.pmem   (one char longer: we remove one blank from the padding run)
-File size/offsets are unchanged. Safe to run twice.
+vendor_file_contexts already labels the by-name SYMLINKS (60000000.pmem/by-name/misc ->
+misc_block_device, ...), but init relabels the real nodes by their own path, so /dev/block/pmem0p8
+ends up as generic block_device and hal_bootctl / vold are denied (vold then blocks post-fs-data).
+We overwrite three unused custom_ab_block_device lines (abl/bl1/bl2) with node rules for
+misc, userdata and metadata. Line lengths are preserved (padded with spaces). Safe to run twice.
 """
 import re, struct, sys
 
@@ -24,20 +24,6 @@ def partitions(f):
         out[e[56:128].decode("utf-16le").rstrip("\0")] = (a * 512, (b - a + 1) * 512)
     return out
 
-OLD = rb"14700000\.ufs"; NEW = rb"60000000\.pmem"
-LINE = re.compile(rb"^(/dev/block/platform/)14700000\\\.ufs(\S*)([ \t]+)(.*)$", re.M)
-
-def fix(buf):
-    n = skipped = 0
-    def sub(m):
-        nonlocal n, skipped
-        ws = m.group(3)
-        if len(ws) < 2:
-            skipped += 1; return m.group(0)
-        n += 1
-        return m.group(1) + NEW + m.group(2) + ws[:-1] + m.group(4)
-    return LINE.sub(sub, buf), n, skipped
-
 def dump(f, parts, out="selabels_dump.txt"):
     pat = re.compile(rb"^[^\n]*(by-name|misc_block_device|userdata_block_device|boot_block_device|\.ufs)[^\n]*$", re.M)
     seen = set(); lines = []
@@ -51,6 +37,20 @@ def dump(f, parts, out="selabels_dump.txt"):
     open(out, "w").write("\n".join(lines[:600]))
     print("wrote", out, len(lines), "lines")
 
+
+RULE = re.compile(rb"^/dev/block/platform/60000000\.pmem/by-name/(abl|bl1|bl2)_\[ab\][ \t]+u:object_r:custom_ab_block_device:s0[ \t]*$", re.M)
+WANT = (("misc", b"misc_block_device"), ("userdata", b"userdata_block_device"), ("metadata", b"metadata_block_device"))
+
+def gpt_index(f):
+    f.seek(512); h = f.read(92)
+    lba = struct.unpack_from("<Q", h, 72)[0]; n, sz = struct.unpack_from("<II", h, 80)
+    f.seek(lba * 512); raw = f.read(n * sz); idx = {}
+    for i in range(n):
+        e = raw[i*sz:(i+1)*sz]
+        if e[:16] == b"\0" * 16: continue
+        idx[e[56:128].decode("utf-16le").rstrip("\0")] = i + 1
+    return idx
+
 def main():
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     dry = "--dry-run" in sys.argv
@@ -58,18 +58,23 @@ def main():
     with open(args[0], "r+b") as f:
         parts = partitions(f)
         if "--dump" in sys.argv: dump(f, parts); return
-        total = 0
-        for name in ("vendor_a", "system_ext_a", "system_a", "odm_a"):
-            if name not in parts: continue
-            off, size = parts[name]
-            f.seek(off); buf = f.read(size)
-            if OLD not in buf: print(f"{name}: no 14700000.ufs labels"); continue
-            new, n, skipped = fix(buf)
-            if len(new) != len(buf): sys.exit("internal error: length changed")
-            left = len(re.findall(rb"14700000\\\.ufs", new))
-            print(f"{name}: rewrote {n} label lines, skipped {skipped}, remaining mentions {left}")
-            total += n
-            if n and not dry:
-                f.seek(off); f.write(new)
-        print("dry run, nothing written" if dry else f"done ({total} lines)")
+        idx = gpt_index(f)
+        off, size = parts["vendor_a"]
+        f.seek(off); buf = bytearray(f.read(size))
+        rules = []
+        for name, typ in WANT:
+            if name not in idx: sys.exit("partition %s not in GPT" % name)
+            line = b"/dev/block/pmem0p%d u:object_r:%s:s0" % (idx[name], typ)
+            if line in buf: print("already present:", line.decode()); continue
+            rules.append(line)
+        slots = list(RULE.finditer(bytes(buf)))
+        if len(slots) < len(rules): sys.exit("only %d free label lines found, need %d" % (len(slots), len(rules)))
+        for line, m in zip(rules, slots):
+            old = m.group(0)
+            if len(line) > len(old): sys.exit("rule longer than slot")
+            print("slot @%#x: %s  ->  %s" % (off + m.start(), old[:60].decode(), line.decode()))
+            buf[m.start():m.end()] = line.ljust(len(old))
+        if rules and not dry:
+            f.seek(off); f.write(bytes(buf))
+        print("dry run, nothing written" if dry else "done (%d rules)" % len(rules))
 main()
