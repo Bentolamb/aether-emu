@@ -5,7 +5,8 @@
 
 No KeyMint/Trusty exists in the emulator, so keystore2 and odsign never finish. init.rc waits on
 props they would set (keystore.module_hash.sent, odsign.key.done, odsign.verification.done).
-We turn those waits into setprops and stop starting odsign. Safe to run twice.
+It also turns logcatd.rc into a logcat (warnings+, main/system/crash) -> kernel log -> UART service,
+so zygote/system_server errors become visible. We turn those waits into setprops and stop starting odsign. Safe to run twice.
 """
 import struct, sys
 
@@ -15,6 +16,11 @@ EDITS = [
     (b"wait_for_prop odsign.verification.done 1", b"setprop odsign.verification.done 1"),
     (b"\n    start odsign\n", b"\n    # odsign\n"),
 ]
+
+import re
+LOGCAT = re.compile(rb"service logcatd /system/bin/logcatd [^\n]*\n    class late_start\n    disabled\n")
+LOGCAT_NEW = (b"service logcatd /system/bin/logcat -b main,system,crash -v threadtime *:W\n"
+              b"    seclabel u:r:init:s0\n    stdio_to_kmsg\n    class late_start\n    # disabl\n")
 
 def partitions(f):
     f.seek(512); h = f.read(92)
@@ -44,6 +50,17 @@ def main():
                 if i < 0: break
                 buf[i:i+len(old)] = new; pos = i + len(old); n += 1
             print("%-50s %d hit(s)" % (old.strip().decode(), n)); total += n
+        m = LOGCAT.search(buf)
+        if m:
+            old = m.group(0); new = LOGCAT_NEW
+            if len(new) > len(old): sys.exit("logcat replacement too long")
+            # pad inside the first line so total length is unchanged
+            new = new.replace(b" *:W\n", b" *:W" + b" " * (len(old) - len(new)) + b"\n", 1)
+            assert len(new) == len(old)
+            buf[m.start():m.end()] = new; total += 1
+            print("logcat -> UART service (logcatd.rc)  1 hit(s)")
+        else:
+            print("logcatd.rc: already patched or not found")
         if total and not dry:
             f.seek(off); f.write(bytes(buf))
         print("dry run, nothing written" if dry else "done (%d edits)" % total)
