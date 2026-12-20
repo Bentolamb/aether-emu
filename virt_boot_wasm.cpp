@@ -123,9 +123,11 @@ static uint32_t gicd_isenabler0 = 0;
 static uint64_t cntv_ctl = 0, cntv_cval = 0, timer_skip = 0;
 static bool timer_active = false;
 
-static constexpr size_t TLB_SIZE = 4096;
+static constexpr size_t TLB_SIZE = 16384;
 static TlbEntry tlb[TLB_SIZE] = {};
 static uint64_t tlb_gen = 1;
+static uint64_t fetch_cache_page = M64, fetch_cache_pa = 0, fetch_cache_gen = 0;
+static bool fetch_cache_el0_ok = false, fetch_cache_el1_ok = false;
 static bool mmu_on = false;
 static uint64_t excl_addr = M64;
 static bool excl_valid = false;
@@ -272,6 +274,26 @@ static inline uint64_t extend_val(uint64_t val, uint32_t opt, uint32_t sh, uint3
     return (v << sh) & mask;
 }
 
+static inline uint64_t read_small(const uint8_t* p, uint32_t nb) {
+    switch (nb) {
+        case 1: return *p;
+        case 2: { uint16_t v; std::memcpy(&v, p, 2); return v; }
+        case 4: { uint32_t v; std::memcpy(&v, p, 4); return v; }
+        case 8: { uint64_t v; std::memcpy(&v, p, 8); return v; }
+        default: { uint64_t v = 0; std::memcpy(&v, p, nb); return v; }
+    }
+}
+
+static inline void write_small(uint8_t* p, uint64_t val, uint32_t nb) {
+    switch (nb) {
+        case 1: *p = static_cast<uint8_t>(val); return;
+        case 2: { uint16_t v = static_cast<uint16_t>(val); std::memcpy(p, &v, 2); return; }
+        case 4: { uint32_t v = static_cast<uint32_t>(val); std::memcpy(p, &v, 4); return; }
+        case 8: { uint64_t v = val; std::memcpy(p, &v, 8); return; }
+        default: std::memcpy(p, &val, nb); return;
+    }
+}
+
 static inline uint64_t read_pa_u64(uint64_t pa) {
     if (pa >= RAM_BASE && pa < ram_end && (ram_end - pa) >= 8) {
         uint64_t v;
@@ -296,16 +318,9 @@ static inline bool check_perm(uint8_t ap, uint8_t pxn, uint8_t uxn,
     return true;
 }
 
-static uint64_t translate(uint64_t va, bool is_exec, bool is_write, uint32_t eff_el = cur_el) {
-    if (!mmu_on) return va;
-    uint64_t page = va >> 12;
+static __attribute__((noinline)) uint64_t translate_slow(uint64_t va, bool is_exec, bool is_write,
+                                                        uint32_t eff_el, uint64_t page) {
     TlbEntry& e = tlb[page & (TLB_SIZE - 1)];
-    if (e.gen == tlb_gen && e.page == page) {
-        if (!check_perm(e.ap, e.pxn, e.uxn, eff_el, is_exec, is_write))
-            throw MmuFault{va, is_exec, is_write, static_cast<uint32_t>(0x0C + e.lvl)};
-        return e.pa_base | (va & 0xFFFULL);
-    }
-
     uint64_t tcr = sr_vals[SR(3, 0, 2, 0, 2)];
     uint64_t tb;
     uint32_t tsz;
@@ -361,6 +376,19 @@ static uint64_t translate(uint64_t va, bool is_exec, bool is_write, uint32_t eff
     throw MmuFault{va, is_exec, is_write, 0x07};
 }
 
+
+static inline __attribute__((always_inline)) uint64_t translate(uint64_t va, bool is_exec, bool is_write, uint32_t eff_el = cur_el) {
+    if (__builtin_expect(!mmu_on, 0)) return va;
+    uint64_t page = va >> 12;
+    TlbEntry& e = tlb[page & (TLB_SIZE - 1)];
+    if (__builtin_expect(e.gen == tlb_gen && e.page == page, 1)) {
+        if (__builtin_expect(!check_perm(e.ap, e.pxn, e.uxn, eff_el, is_exec, is_write), 0))
+            throw MmuFault{va, is_exec, is_write, static_cast<uint32_t>(0x0C + e.lvl)};
+        return e.pa_base | (va & 0xFFFULL);
+    }
+    return translate_slow(va, is_exec, is_write, eff_el, page);
+}
+
 static inline uint32_t pl011_id(uint64_t off) {
     switch (off) {
         case 0xFE0: return 0x11; case 0xFE4: return 0x10;
@@ -380,9 +408,8 @@ static uint64_t mem_read(uint64_t va, uint32_t nb, uint32_t eff_el = cur_el) {
         uint64_t pa2 = translate((va + lo) & M64, false, false, eff_el);
         if (pa1 >= RAM_BASE && pa1 < ram_end && (ram_end - pa1) >= lo &&
             pa2 >= RAM_BASE && pa2 < ram_end && (ram_end - pa2) >= hi) {
-            uint64_t vlo = 0, vhi = 0;
-            std::memcpy(&vlo, ram.data() + (pa1 - RAM_BASE), lo);
-            std::memcpy(&vhi, ram.data() + (pa2 - RAM_BASE), hi);
+            uint64_t vlo = read_small(ram.data() + (pa1 - RAM_BASE), lo);
+            uint64_t vhi = read_small(ram.data() + (pa2 - RAM_BASE), hi);
             return vlo | (vhi << (lo * 8U));
         }
         uint64_t v = 0;
@@ -392,9 +419,7 @@ static uint64_t mem_read(uint64_t va, uint32_t nb, uint32_t eff_el = cur_el) {
     }
     uint64_t pa = translate(va, false, false, eff_el);
     if (pa >= RAM_BASE && pa < ram_end && (ram_end - pa) >= nb) {
-        uint64_t v = 0;
-        std::memcpy(&v, ram.data() + (pa - RAM_BASE), nb);
-        return v;
+        return read_small(ram.data() + (pa - RAM_BASE), nb);
     }
     if (pa >= UART_BASE && pa < UART_END) {
         uint64_t off = pa - UART_BASE;
@@ -444,9 +469,8 @@ static void mem_write(uint64_t va, uint64_t val, uint32_t nb, uint32_t eff_el = 
         uint64_t pa2 = translate((va + lo) & M64, false, true, eff_el);
         if (pa1 >= RAM_BASE && pa1 < ram_end && (ram_end - pa1) >= lo &&
             pa2 >= RAM_BASE && pa2 < ram_end && (ram_end - pa2) >= hi) {
-            uint64_t val_hi = val >> (lo * 8U);
-            std::memcpy(ram.data() + (pa1 - RAM_BASE), &val, lo);
-            std::memcpy(ram.data() + (pa2 - RAM_BASE), &val_hi, hi);
+            write_small(ram.data() + (pa1 - RAM_BASE), val, lo);
+            write_small(ram.data() + (pa2 - RAM_BASE), val >> (lo * 8U), hi);
             return;
         }
         for (uint32_t i = 0; i < nb; ++i)
@@ -455,7 +479,7 @@ static void mem_write(uint64_t va, uint64_t val, uint32_t nb, uint32_t eff_el = 
     }
     uint64_t pa = translate(va, false, true, eff_el);
     if (pa >= RAM_BASE && pa < ram_end && (ram_end - pa) >= nb) {
-        std::memcpy(ram.data() + (pa - RAM_BASE), &val, nb);
+        write_small(ram.data() + (pa - RAM_BASE), val, nb);
         return;
     }
     if (pa >= UART_BASE && pa < UART_END) {
@@ -502,7 +526,30 @@ static void mem_write(uint64_t va, uint64_t val, uint32_t nb, uint32_t eff_el = 
 }
 
 static inline uint32_t fetch_insn(uint64_t va) {
+    uint64_t page = va >> 12;
+    if (__builtin_expect(mmu_on && fetch_cache_gen == tlb_gen && fetch_cache_page == page, 1)) {
+        bool ok = cur_el ? fetch_cache_el1_ok : fetch_cache_el0_ok;
+        if (__builtin_expect(ok, 1)) {
+            uint64_t pa = fetch_cache_pa | (va & 0xFFFULL);
+            if (__builtin_expect(pa >= RAM_BASE && pa < ram_end && (ram_end - pa) >= 4, 1)) {
+                uint32_t w;
+                std::memcpy(&w, ram.data() + (pa - RAM_BASE), 4);
+                return w;
+            }
+        }
+    }
     uint64_t pa = translate(va, true, false, cur_el);
+    if (mmu_on) {
+        TlbEntry& e = tlb[page & (TLB_SIZE - 1)];
+        if (e.gen == tlb_gen && e.page == page) {
+            fetch_cache_page = page;
+            fetch_cache_pa = e.pa_base;
+            fetch_cache_gen = tlb_gen;
+            bool el0_ok = (e.ap == 1 || e.ap == 3);
+            fetch_cache_el0_ok = el0_ok && !e.uxn;
+            fetch_cache_el1_ok = !(e.pxn || el0_ok);
+        }
+    }
     if (pa >= RAM_BASE && pa < ram_end && (ram_end - pa) >= 4) {
         uint32_t w;
         std::memcpy(&w, ram.data() + (pa - RAM_BASE), 4);
@@ -595,11 +642,7 @@ static uint64_t wasm_max_steps = 0;
 static bool wasm_halted = false;
 
 
-static int aeot_step_once(std::string& stop_reason) {
-#ifdef AEOT_WASM
-    if (wasm_halted) { stop_reason = "halted"; return 1; }
-    if (wasm_max_steps != 0 && steps >= wasm_max_steps) { stop_reason = "max_steps reached"; return 1; }
-#endif
+static __attribute__((always_inline)) inline int aeot_step_once(std::string& stop_reason) {
     if (!(daif & 0x80ULL) && sr_vals[SR(3,0,12,0,0)] != 0 && (timer_irq_pending() || uart_irq_pending())) {
         take_irq();
     }
@@ -608,11 +651,12 @@ static int aeot_step_once(std::string& stop_reason) {
         uint32_t w = fetch_insn(pc);
         fetched = true;
         uint64_t next_pc = (pc + 4ULL) & M64;
+#ifndef AEOT_WASM
         hist[hist_pos] = {steps, pc, w};
         hist_pos = (hist_pos + 1) % 20;
         if (hist_cnt < 20) ++hist_cnt;
+#endif
         ++steps;
-        bool wfi_hit = false;
 
         uint32_t top4 = (w >> 25) & 0xFU;
         if (w == 0xD503201FU) {
@@ -728,12 +772,14 @@ static int aeot_step_once(std::string& stop_reason) {
                     }
                 } else if (op0 == 0U && crn == 2U && op1 == 3U && rt == 31U) {
                     if (crm == 0U && op2 == 3U) {
-                        wfi_hit = true;
                         if (!timer_irq_pending() && !uart_irq_pending() &&
                             (cntv_ctl & 1ULL) && !(cntv_ctl & 2ULL) && cntvct() < cntv_cval) {
                             uint64_t delta = cntv_cval - cntvct();
                             timer_skip += (delta > 24000000ULL) ? 24000000ULL : delta;
                         }
+                        pc = next_pc;
+                        if (++wfi_streak >= 16U) { stop_reason = "WFI idle halt"; return 1; }
+                        return 0;
                     }
                 } else if (op0 == 0U && crn == 3U && op1 == 3U) {
                     if (op2 == 2U) { excl_addr = M64; excl_valid = false; }
@@ -761,10 +807,6 @@ static int aeot_step_once(std::string& stop_reason) {
                     }
                     uint64_t imm16 = (w >> 5) & 0xFFFFULL;
                     take_exception(0x0ULL, (0x15ULL << 26) | imm16, 0, false, next_pc);
-
-                    if (wfi_hit) {
-                        if (++wfi_streak >= 16) { stop_reason = "WFI idle halt"; return 1; }
-                    } else wfi_streak = 0;
                     return 0;
                 } else {
                     char buf[96];
@@ -1137,11 +1179,7 @@ static int aeot_step_once(std::string& stop_reason) {
             }
         }
 
-        if (wfi_hit) {
-            if (++wfi_streak >= 16U) { stop_reason = "WFI idle halt"; return 1; }
-        } else {
-            wfi_streak = 0U;
-        }
+        wfi_streak = 0U;
         pc = next_pc;
         return 0;
     } catch (const MmuFault& mf) {
@@ -1277,6 +1315,8 @@ void aeot_init(uint64_t max_steps) {
     cntv_ctl = 0; cntv_cval = 0; timer_skip = 0; timer_active = false;
     cntvct_jitter_acc = 0; cntvct_rng_state = 0x9E3779B97F4A7C15ULL;
     hist_pos = 0; hist_cnt = 0; pc = RAM_BASE;
+    fetch_cache_page = M64; fetch_cache_gen = 0; fetch_cache_pa = 0;
+    fetch_cache_el0_ok = fetch_cache_el1_ok = false;
     init_sysreg(SR(3,0,0,0,0), 0x411FD070ULL);
     init_sysreg(SR(3,0,0,0,5), 0x80000000ULL);
     init_sysreg(SR(3,0,0,4,0), 0x11ULL);
@@ -1346,16 +1386,26 @@ uint32_t aeot_uart_pop(uint8_t* out, uint32_t max_len) {
 uint32_t aeot_step(uint32_t budget) {
     if (wasm_halted) return 2;
     uint32_t ran = 0;
-    while (ran < budget && !wasm_halted) {
-        if (wasm_max_steps != 0 && steps >= wasm_max_steps) {
-            wasm_last_reason = "max_steps reached";
-            return 1;
+    if (wasm_max_steps == 0) {
+        while (ran < budget) {
+            if (aeot_step_once(wasm_last_reason) != 0) {
+                wasm_halted = true;
+                return 2;
+            }
+            ++ran;
         }
-        if (aeot_step_once(wasm_last_reason) != 0) {
-            wasm_halted = true;
-            return 2;
+    } else {
+        while (ran < budget) {
+            if (steps >= wasm_max_steps) {
+                wasm_last_reason = "max_steps reached";
+                return 1;
+            }
+            if (aeot_step_once(wasm_last_reason) != 0) {
+                wasm_halted = true;
+                return 2;
+            }
+            ++ran;
         }
-        ++ran;
     }
     return 0;
 }
