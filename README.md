@@ -4,7 +4,7 @@
 
 **An Android Emulator on TurboWarp.**
 
-[![Version](https://img.shields.io/badge/version-0.1.0-blue?style=for-the-badge)](https://github.com/Bentolamb/aether-emu)   [![Platform](https://img.shields.io/badge/platform-TurboWarp-red?style=for-the-badge)](https://turbowarp.org/)   [![Android Version](https://img.shields.io/badge/android%20version-Android%2017-green?style=for-the-badge)](https://www.android.com/intl/en_us/new-features-on-android/?category=android-17#gms-filter)
+[![Version](https://img.shields.io/badge/version-0.2.2-blue?style=for-the-badge)](https://github.com/Bentolamb/aether-emu)   [![Platform](https://img.shields.io/badge/platform-TurboWarp-red?style=for-the-badge)](https://turbowarp.org/)   [![Android Version](https://img.shields.io/badge/android%20version-Android%2017-green?style=for-the-badge)](https://www.android.com/intl/en_us/new-features-on-android/?category=android-17#gms-filter)
 
 </div>
 
