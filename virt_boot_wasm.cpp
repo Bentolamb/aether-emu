@@ -519,6 +519,7 @@ static void take_exception(uint64_t vec_off, uint64_t esr, uint64_t far,
     uint64_t spsr = (uint64_t(fn) << 31) | (uint64_t(fz) << 30) |
                     (uint64_t(fc) << 29) | (uint64_t(fv) << 28) |
                     (daif & 0x3C0ULL) | (cur_el ? (spsel ? 5ULL : 4ULL) : 0ULL);
+    excl_addr = M64; excl_valid = false;
     sr_vals[SR(3, 0, 4, 0, 0)] = spsr;
     sr_vals[SR(3, 0, 4, 0, 1)] = elr;
     if (!is_irq) sr_vals[SR(3, 0, 5, 2, 0)] = esr;
@@ -658,6 +659,7 @@ static int aeot_step_once(std::string& stop_reason) {
                 daif = spsr & 0x3C0ULL;
                 cur_el = (spsr >> 2) & 3U;
                 spsel = spsr & 1U;
+                excl_addr = M64; excl_valid = false; // ERET clears the local exclusive monitor
             } else if ((w & 0xFFC00000U) == 0xD5000000U) { // SYS / MRS / MSR / HINT / BAR
                 uint32_t L = (w >> 21) & 1U;
                 uint32_t op0 = (w >> 19) & 3U;
@@ -1125,7 +1127,13 @@ static int aeot_step_once(std::string& stop_reason) {
             }
         } else if ((top4 & 0b0111U) == 0b0111U) { // Data Processing - SIMD & FP
             if (!exec_scalar_fp(w)) {
-                (void)exec_neon(w);
+                if (!exec_neon(w)) {
+                    static uint32_t unimpl_logged = 0;
+                    if (unimpl_logged < 64U) {
+                        ++unimpl_logged;
+                        std::printf("[AEoT] unimplemented SIMD/FP insn %08X at pc=%llX (treated as NOP)\n", w, (unsigned long long)pc);
+                    }
+                }
             }
         }
 
