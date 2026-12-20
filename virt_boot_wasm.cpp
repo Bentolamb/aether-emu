@@ -167,16 +167,22 @@ static uint64_t hist_cnt = 0;
 
 static uint64_t cntvct_jitter_acc = 0;
 static uint64_t cntvct_rng_state = 0x9E3779B97F4A7C15ULL;
+#ifndef AEOT_TICKS_PER_STEP
+#define AEOT_TICKS_PER_STEP 4ULL
+#endif
+// Side-effect free counter used for internal timer comparisons (evaluated every step).
+static inline uint64_t cntvct_raw() { return steps * AEOT_TICKS_PER_STEP + timer_skip + cntvct_jitter_acc; }
+// Guest-visible counter read: adds a little jitter (entropy for crng) per guest read only.
 static inline uint64_t cntvct() {
     uint64_t x = cntvct_rng_state;
     x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
     cntvct_rng_state = x;
     cntvct_jitter_acc += ((x * 0x2545F4914F6CDD1DULL) >> 58) & 0x3FULL;
-    return steps * 4ULL + timer_skip + cntvct_jitter_acc;
+    return steps * AEOT_TICKS_PER_STEP + timer_skip + cntvct_jitter_acc;
 }
-static inline bool timer_line() { return (cntv_ctl & 1ULL) && !(cntv_ctl & 2ULL) && (cntvct() >= cntv_cval); }
+static inline bool timer_line() { return (cntv_ctl & 1ULL) && !(cntv_ctl & 2ULL) && (cntvct_raw() >= cntv_cval); }
 static inline uint64_t cntv_ctl_read() {
-    return (cntv_ctl & 3ULL) | (((cntv_ctl & 1ULL) && cntvct() >= cntv_cval) ? 4ULL : 0ULL);
+    return (cntv_ctl & 3ULL) | (((cntv_ctl & 1ULL) && cntvct_raw() >= cntv_cval) ? 4ULL : 0ULL);
 }
 static inline bool timer_irq_enabled() {
     return (gicd_isenabler0 & (1U << 27)) && (gicd_regs[0] & 1U) && (gicc_regs[0] & 1U);
@@ -671,7 +677,7 @@ static int aeot_step_once(std::string& stop_reason) {
                         else if (key == SR(3, 0, 4, 1, 0)) val = sp_el0;
                         else if (key == SR(3, 3, 14, 0, 2) || key == SR(3, 3, 14, 0, 1)) val = cntvct();
                         else if (key == SR(3, 3, 14, 3, 1)) {
-                            bool cond = (cntv_ctl & 1ULL) && (cntvct() >= cntv_cval);
+                            bool cond = (cntv_ctl & 1ULL) && (cntvct_raw() >= cntv_cval);
                             val = (cntv_ctl & 3ULL) | (cond ? 4ULL : 0ULL);
                         }
                         else if (key == SR(3, 3, 14, 3, 2)) val = cntv_cval;
