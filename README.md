@@ -29,21 +29,23 @@ You can use it for anything, it's basically a virtual smartphone.
 
 | Milestone | Description | Status |
 |---|---|---|
-| ARM64 CPU emulation | Linux kernel boot and initialization | ✅ Core execution working |
-| Linux kernel boot | Interactive Android userspace shell | ✅ Kernel successfully boots |
-| Android init (first stage) | Android system services | ✅ Reached and executing |
-| Android init (second stage) | Android display and rendering | ✅ Successfully reached |
-| ueventd / device initialization | Touchscreen and input handling | ✅ Progressing through device setup |
-| Loop device initialization | Running Android applications | ✅ 48 loop devices |
-| APEX bootstrapd | Complete Android environment | ✅ Successfully activated 4 packages |
-| Android userspace initialization | Complete Android environment | 🟢 Progressing through services |
-| Binder / ServiceManager | Complete Android environment | 🟡 Active, but encountering service communication loops |
-| Android system services | Complete Android environment | 🟡 Some services start; others fail or restart |
-| Android framework | Complete Android environment | ❌ Not yet confirmed |
-| Graphics / display | Complete Android environment | ❌ Not yet confirmed |
-| Input handling | Complete Android environment | ❌ Not yet confirmed |
-| Android applications | Complete Android environment | ❌ Not yet confirmed |
-| Full Android boot | Complete Android environment | ❌ `sys.boot_completed=1` not yet reached |
+| ARM64 CPU emulation | Guest ARM64 instruction execution | ✅ Working |
+| Linux kernel boot | Kernel initialization and boot | ✅ Working |
+| Android init (first stage) | First-stage init execution | ✅ Reached |
+| Android init (second stage) | Second-stage init execution | ✅ Reached |
+| ueventd | Android device-event management | 🟢 Progressing |
+| Loop devices | Loop-device allocation | 🟢 48 allocated |
+| APEX bootstrap | Bootstrap APEX package activation | ✅ Working |
+| Android early initialization | Early init actions and platform setup | 🟢 Progressing |
+| Android userspace | Starting and managing Android processes | 🟢 Progressing |
+| Binder IPC | Binder communication infrastructure | 🟡 Partially working |
+| ServiceManager | Android service registration and discovery | 🟡 Active, but experiencing service loops |
+| Android system services | Stable startup of essential system services | 🟡 In progress |
+| Android framework | Android framework startup | ⬜ Not reached |
+| Graphics and display | Android graphical interface | ⬜ Not reached |
+| Input handling | Touchscreen and input integration | ⬜ Not reached |
+| Android applications | Launching Android applications | ⬜ Not reached |
+| Full Android boot | Reaching `sys.boot_completed=1` | ⬜ Not reached |
 
 # How can I use it?
 
