@@ -23,6 +23,16 @@ LOGCAT = re.compile(rb"service logcatd /system/bin/logcatd [^\n]*\n    class lat
 LOGCAT_NEW = (b"service logcatd /system/bin/logcat -b main,system,crash -v threadtime *:W\n"
               b"    seclabel u:r:init:s0\n    stdio_to_kmsg\n    class late_start\n    # disabl\n")
 
+# (partition, regex, same-length replacement builder). Disables crash-looping HW services.
+CLS = lambda m: m.group(1) + b"xarly_hal"
+RX = [
+    ("vendor_a", rb"(service storageproxyd [^\n]*\n[^\n]*\n    class )early_hal", CLS),
+    ("vendor_a", rb"(service vendor\.citadeld [^\n]*\n    class )early_hal", CLS),
+    ("vendor_a", rb"(service vendor\.keymint-trusty [^\n]*\n[^\n]*\n    class )early_hal", CLS),
+    ("vendor_a", rb"(\n    )restart( storageproxyd\n)", lambda m: m.group(1) + b"#estart" + m.group(2)),
+    ("system_a", rb"(\n    )onrestart( restart --only-if-running zygote\n)", lambda m: m.group(1) + b"#nrestart" + m.group(2)),
+]
+
 def partitions(f):
     f.seek(512); h = f.read(92)
     if h[:8] != b"EFI PART": sys.exit("no GPT in disk.bin")
@@ -64,5 +74,14 @@ def main():
             print("logcatd.rc: already patched or not found")
         if total and not dry:
             f.seek(off); f.write(bytes(buf))
+        for part, rx, fn in RX:
+            po, ps = partitions(f)[part]
+            f.seek(po); pb = bytearray(f.read(ps)); n = 0
+            for m in list(re.finditer(rx, bytes(pb))):
+                new = fn(m)
+                assert len(new) == len(m.group(0))
+                pb[m.start():m.end()] = new; n += 1
+            print("%-50s %d hit(s) [%s]" % (rx[:48].decode(errors="replace"), n, part))
+            if n and not dry: f.seek(po); f.write(bytes(pb)); total += n
         print("dry run, nothing written" if dry else "done (%d edits)" % total)
 main()
