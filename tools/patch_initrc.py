@@ -6,7 +6,7 @@
 No KeyMint/Trusty exists in the emulator, so keystore2 and odsign never finish. init.rc waits on
 props they would set (keystore.module_hash.sent, odsign.key.done, odsign.verification.done).
 It also turns logcatd.rc into a logcat (warnings+, main/system/crash) -> kernel log -> UART service,
-so zygote/system_server errors become visible. We turn those waits into setprops and stop starting odsign. Safe to run twice.
+so zygote/system_server errors become visible. vdc keymaster earlyBootEnded blocks ~2200 s of guest time (vold waits on dead keystore2); it becomes a setprop. We turn those waits into setprops and stop starting odsign. Safe to run twice.
 """
 import struct, sys
 
@@ -14,6 +14,7 @@ EDITS = [
     (b"wait_for_prop keystore.module_hash.sent true", b"setprop keystore.module_hash.sent true"),
     (b"wait_for_prop odsign.key.done 1", b"setprop odsign.key.done 1"),
     (b"wait_for_prop odsign.verification.done 1", b"setprop odsign.verification.done 1"),
+    (b"exec - system system -- /system/bin/vdc keymaster earlyBootEnded", b"setprop keystore.early_boot_ended 1"),
     (b"\n    start odsign\n", b"\n    # odsign\n"),
 ]
 
