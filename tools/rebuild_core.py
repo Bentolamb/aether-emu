@@ -11,7 +11,8 @@ Run from anywhere; the repo root is found relative to this file.
 import argparse, base64, io, json, os, re, shutil, subprocess, sys, zipfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+HERE = Path(__file__).resolve().parent
+ROOT = HERE if (HERE / "virt_boot_wasm.cpp").exists() else HERE.parent  # flat folder or repo tools/
 EMSDK_WIN = Path(r"C:\Users\bento\Documents\emsdk")
 
 EXPORTS = ["_aeot_init", "_aeot_set_ram_size", "_aeot_load_blob", "_aeot_uart_push", "_aeot_uart_pop",
