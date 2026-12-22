@@ -1338,7 +1338,7 @@ void aeot_init(uint64_t max_steps) {
 int aeot_set_ram_size(uint64_t size) {
     // Grow (never shrink) the guest RAM region from RAM_BASE upward, preserving
     // any already-loaded boot blobs in the first ram_size bytes.
-    constexpr uint64_t MAX_RAM_SIZE = 0xF0000000ULL;  // leave room in 4 GiB wasm memory
+    constexpr uint64_t MAX_RAM_SIZE = 0x1C0000000ULL;  // 7 GiB; needs -sMAXIMUM_MEMORY=8gb
     if (size < RAM_DEFAULT_SIZE) size = RAM_DEFAULT_SIZE;
     size = (size + 0xFFFULL) & ~0xFFFULL;
     if (size > MAX_RAM_SIZE) return -1;

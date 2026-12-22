@@ -19,7 +19,7 @@ EXPORTS = ["_aeot_init", "_aeot_set_ram_size", "_aeot_load_blob", "_aeot_uart_pu
            "_aeot_step", "_aeot_steps", "_aeot_steps_lo", "_aeot_steps_hi", "_aeot_pc_lo", "_aeot_pc_hi",
            "_aeot_halted", "_aeot_last_error", "_malloc", "_free"]
 FLAGS = ["-O3", "-std=c++17", "-DAEOT_WASM", "-fwasm-exceptions", "-sMODULARIZE=1", "-sEXPORT_NAME=createAEoTCore",
-         "-sMEMORY64=1", "-sALLOW_MEMORY_GROWTH=1", "-sINITIAL_MEMORY=335544320", "-sMAXIMUM_MEMORY=4gb",
+         "-sMEMORY64=1", "-sALLOW_MEMORY_GROWTH=1", "-sINITIAL_MEMORY=335544320", "-sMAXIMUM_MEMORY=8gb",
          "-sEXPORTED_RUNTIME_METHODS=ccall,cwrap,HEAPU8,UTF8ToString",
          "-sEXPORTED_FUNCTIONS=" + ",".join(EXPORTS), "-sENVIRONMENT=web,worker,node"]
 
