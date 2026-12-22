@@ -371,6 +371,19 @@ static bool exec_neon(uint32_t w) {
     uint32_t rd = w & 0x1FU, rn = (w >> 5) & 0x1FU, rm = (w >> 16) & 0x1FU;
     uint32_t Q = (w >> 30) & 1U, U = (w >> 29) & 1U, sz = (w >> 22) & 3U;
 
+    // 0. DUP (scalar, element), e.g. "mov d19, v3.d[1]" (used by the kernel NEON SHA-256)
+    if ((w & 0xFFE0FC00U) == 0x5E000400U) {
+        uint32_t imm5 = rm, s = 0;
+        while (s < 4U && !((imm5 >> s) & 1U)) ++s;
+        if (s > 3U) return false;
+        uint32_t idx = imm5 >> (s + 1U), bits = 8U << s;
+        uint64_t half = (idx * bits >= 64U) ? vregs[rn].hi : vregs[rn].lo;
+        uint64_t v = half >> ((idx * bits) & 63U);
+        if (bits < 64U) v &= (1ULL << bits) - 1ULL;
+        vregs[rd] = {v, 0ULL};
+        return true;
+    }
+
     // 1. AdvSIMD modified immediate (MOVI, MVNI, ORR, BIC, FMOV vec)
     if ((w & 0x9FF80C00U) == 0x0F000400U) {
         uint32_t op = U;
