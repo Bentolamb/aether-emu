@@ -296,6 +296,28 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB2AIzYAF+AGABfgF+YAF/AGAAAGADfn5+AX5gAX4Bf
       this.core._aeot_init(BigInt(maxSteps));
     }
 
+    // [[base, size], ...] from every memory@ node's "reg" (address-cells = size-cells = 2).
+    async _dtbMemory(file) {
+      const buf = await file.arrayBuffer();
+      const v = new DataView(buf);
+      if (v.getUint32(0) !== 0xd00dfeed) return [];
+      const str = (o) => { let s = ""; while (v.getUint8(o)) s += String.fromCharCode(v.getUint8(o++)); return s; };
+      const strings = v.getUint32(12), out = [];
+      let p = v.getUint32(8), node = "";
+      while (p + 4 <= v.byteLength) {
+        const tok = v.getUint32(p); p += 4;
+        if (tok === 1) { node = str(p); p += (node.length + 4) & ~3; }
+        else if (tok === 3) {
+          const len = v.getUint32(p), name = str(strings + v.getUint32(p + 4)); p += 8;
+          if (node.startsWith("memory") && name === "reg")
+            for (let o = p; o + 16 <= p + len; o += 16)
+              out.push([Number(v.getBigUint64(o)), Number(v.getBigUint64(o + 8))]);
+          p += (len + 3) & ~3;
+        } else if (tok === 9) break;
+      }
+      return out;
+    }
+
     _callSetRamSize(bytes) {
       return Number(this.core._aeot_set_ram_size(BigInt(bytes)));
     }
@@ -470,6 +492,8 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB2AIzYAF+AGABfgF+YAF/AGAAAGADfn5+AX5gAX4Bf
         bump(0x48000000, Number(this.picked.dtb.size || 0));
         if (this.picked.initrd) bump(0x49000000, Number(this.picked.initrd.size || 0));
         if (this.picked.disk) bump(0x60000000, Number(this.picked.disk.size || 0));
+        // RAM the DTB declares above the disk (tools/add_ram.py) must be allocated too.
+        for (const [base, size] of await this._dtbMemory(this.picked.dtb)) bump(base, size);
         const ramBytes = Math.max(0x10000000, Math.ceil((maxEnd - 0x40000000) / 0x1000) * 0x1000);
         const ramRc = this._callSetRamSize(ramBytes);
         if (ramRc !== 0) throw new Error("aeot_set_ram_size(" + ramBytes + ") rc=" + ramRc);
