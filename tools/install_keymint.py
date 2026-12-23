@@ -5,7 +5,7 @@
 
 The binary takes the place of the Trusty KeyMint service (same path, so same SELinux label,
 and the vendor VINTF already declares its four interfaces). It is bigger than the old file, so
-it takes over the disk blocks of the largest suitable firmware blob: no driver here loads those.
+it takes over the disk blocks of firmware blobs and of services that are disabled.
 Safe to run twice.
 """
 import os, struct, sys, zipfile
@@ -43,12 +43,19 @@ class Inode:
         xattr_block = struct.unpack_from("<I", r, 0x68)[0] != 0
         struct.pack_into("<I", r, 0x1C, (data_blocks + xattr_block) * (fs.bs // 512))
 
+    def fs_seed(self, sb):
+        if struct.unpack_from("<I", sb, 0x60)[0] & 0x2000: return struct.unpack_from("<I", sb, 0x270)[0]
+        return crc32c(sb[0x68:0x78])
+
+    def block_csum(self, data):
+        c = crc32c(struct.pack("<I", self.num), self.fs_seed(self.fs.rd(1024, 1024)))
+        return crc32c(data, crc32c(bytes(self.raw[0x64:0x68]), c))
+
     def save(self):
         r, fs = self.raw, self.fs
         sb = fs.rd(1024, 1024)
         if struct.unpack_from("<I", sb, 0x64)[0] & 0x400:  # metadata_csum
-            if struct.unpack_from("<I", sb, 0x60)[0] & 0x2000: seed = struct.unpack_from("<I", sb, 0x270)[0]
-            else: seed = crc32c(sb[0x68:0x78])
+            seed = self.fs_seed(sb)
             wide = fs.isz > 128 and struct.unpack_from("<H", r, 0x80)[0] >= 4
             r[0x7C:0x7E] = b"\0\0"
             if wide: r[0x82:0x84] = b"\0\0"
@@ -67,20 +74,50 @@ def files_under(fs, path):
         if kind == 0x4000: yield from files_under(fs, path + "/" + name)
         elif kind == 0x8000: yield path + "/" + name, num
 
-def pick_donor(fs, need):
-    found = []
-    for path, num in files_under(fs, "/firmware"):
+# Binaries of services patch_initrc.py already stops from starting: their contents are never read.
+DEAD = ["/bin/hw/citadeld", "/bin/hw/android.hardware.weaver-service.citadel",
+        "/bin/hw/android.hardware.oemlock-service.citadel", "/bin/hw/android.hardware.authsecret-service.citadel",
+        "/bin/hw/android.hardware.security.keymint-service.citadel",
+        "/bin/hw/android.hardware.security.secretkeeper.trusty", "/bin/hw/android.hardware.usb-service",
+        "/bin/hw/android.hardware.thermal-service.pixel",
+        "/bin/hw/android.hardware.neuralnetworks@service-darwinn-aidl"]
+
+def pick_blocks(fs, need_blocks, keep):
+    """Physical blocks taken from unused files, plus the inodes that give them up."""
+    everything = dict(files_under(fs, ""))
+    owners = {}
+    blocks_of = {}
+    for num in set(everything.values()) | {keep}:
         ino = fs.inode(num)
-        if not ino["flags"] & 0x80000 or struct.unpack_from("<H", ino["iblock"], 6)[0] != 0: continue
-        ex = fs.ext_of(ino)
-        blocks = sum(n for _, n, _ in ex)
-        # must be a plain file without holes, big enough
-        if blocks * fs.bs >= need and all(lb == sum(n for _, n, _ in ex[:i]) for i, (lb, _, _) in enumerate(ex)):
-            found.append((blocks, path, num, ex))
-    for blocks, path, num, ex in sorted(found, reverse=True):
-        targets = [p for _, n, pb in ex for p in range(pb, pb + n)]
-        if fs.block_users(set(targets)) == {num}: return path, num, blocks, targets
-    sys.exit("no unshared firmware file of at least %d bytes; nothing was changed" % need)
+        if not ino["flags"] & 0x80000: continue
+        blocks_of[num] = [p for _, n, pb in fs.ext_of(ino) for p in range(pb, pb + n)]
+        for b in blocks_of[num]: owners[b] = owners.get(b, 0) + 1
+    firmware = [p for p in everything if p.startswith("/firmware/")]
+    cands = [p for p in firmware + DEAD if p in everything and everything[p] in blocks_of and everything[p] != keep]
+    cands.sort(key=lambda p: len(blocks_of[everything[p]]), reverse=True)
+    got, donors = [], []
+    for path in cands:
+        num = everything[path]
+        free = [b for b in blocks_of[num] if owners[b] == 1]  # never a block another file shares
+        if not free or num in donors: continue
+        got += free; donors.append(num)
+        print("  using %s (%d KB)" % (path, len(free) * fs.bs // 1024))
+        if len(got) >= need_blocks: return got[:need_blocks], donors
+    big = sorted(((len(blocks_of[n]) * fs.bs // 1024, p) for p, n in everything.items() if n in blocks_of), reverse=True)
+    print("\nOnly %d of %d KB found. Largest files in vendor (send me this list):" %
+          (len(got) * fs.bs // 1024, need_blocks * fs.bs // 1024))
+    for kb, p in big[:30]: print("  %7d KB  %s" % (kb, p))
+    sys.exit("nothing was changed")
+
+def extents(blocks):
+    out = []
+    for logical, phys in enumerate(blocks):
+        if out and out[-1][2] + out[-1][1] == phys and out[-1][1] < 32768: out[-1][1] += 1
+        else: out.append([logical, 1, phys])
+    return out
+
+def pack_extent(e):
+    return struct.pack("<IHHI", e[0], e[1], e[2] >> 32, e[2] & 0xFFFFFFFF)
 
 def main():
     if len(sys.argv) != 3: sys.exit(__doc__)
@@ -94,21 +131,31 @@ def main():
         if fs.read(fs.inode(exe_num)) == new:
             print("binary already installed")
         else:
-            path, num, blocks, targets = pick_donor(fs, len(new))
-            print("using the space of %s (%d bytes)" % (path, blocks * fs.bs))
+            used = (len(new) + fs.bs - 1) // fs.bs
+            # one spare block in case the extent list needs its own block
+            targets, donors = pick_blocks(fs, used + 1, exe_num)
+            targets.sort()
+            spare, targets = targets[-1], targets[:-1]
             for i, block in enumerate(targets):
                 fs.wr(block * fs.bs, new[i * fs.bs:(i + 1) * fs.bs].ljust(fs.bs, b"\0"))
-            donor, exe = Inode(fs, num), Inode(fs, exe_num)
-            # keep only as many blocks as the binary needs (e2fsck wants size and extents to agree)
-            used = (len(new) + fs.bs - 1) // fs.bs
-            tree, entries = bytearray(donor.info["iblock"]), 0
-            for i, (lb, ln, pb) in enumerate(fs.ext_of(donor.info)):
-                if lb >= used: break
-                struct.pack_into("<IHHI", tree, 12 + 12 * i, lb, min(ln, used - lb), pb >> 32, pb & 0xFFFFFFFF)
-                entries += 1
-            struct.pack_into("<H", tree, 2, entries)
-            exe.set_data(bytes(tree), len(new), used); exe.save()
-            donor.set_data(struct.pack("<HHHHI", 0xF30A, 0, 4, 0, 0).ljust(60, b"\0"), 0, 0); donor.save()
+            ex = extents(targets)
+            exe = Inode(fs, exe_num)
+            if len(ex) <= 4:
+                tree = struct.pack("<HHHHI", 0xF30A, len(ex), 4, 0, 0) + b"".join(map(pack_extent, ex))
+                meta = 0
+            else:  # one index entry in the inode, the extents in a leaf block
+                room = (fs.bs - 16) // 12
+                assert len(ex) <= room
+                leaf = struct.pack("<HHHHI", 0xF30A, len(ex), room, 0, 0) + b"".join(map(pack_extent, ex))
+                leaf = leaf.ljust(12 + 12 * room, b"\0")
+                leaf = (leaf + struct.pack("<I", exe.block_csum(leaf))).ljust(fs.bs, b"\0")
+                fs.wr(spare * fs.bs, leaf)
+                tree = struct.pack("<HHHHIIIHH", 0xF30A, 1, 4, 1, 0, 0, spare & 0xFFFFFFFF, spare >> 32, 0)
+                meta = 1
+            exe.set_data(tree.ljust(60, b"\0"), len(new), used + meta); exe.save()
+            for num in donors:
+                donor = Inode(fs, num)
+                donor.set_data(struct.pack("<HHHHI", 0xF30A, 0, 4, 0, 0).ljust(60, b"\0"), 0, 0); donor.save()
             print("installed %d bytes at %s" % (len(new), EXE))
         # let init start it again
         ino = fs.inode(fs.lookup(RC))
