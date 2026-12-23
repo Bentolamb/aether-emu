@@ -47,6 +47,12 @@ for exe in (b"citadeld", b"android.hardware.weaver-service.citadel", b"android.h
             b"android.hardware.neuralnetworks@service-darwinn-aidl"):
     RX.append(("vendor_a", rb"(service \S+ /vendor/bin/hw/)" + re.escape(exe) + rb"(\n)",
                lambda m: m.group(0)[:-2] + b"X\n"))
+# Without a GPU these two only crash and restart. Undo when the display stack exists.
+RX.append(("system_a", rb"(service surfaceflinger /system/bin/)surfaceflinger(\n)", lambda m: m.group(1) + b"surfaceflingeX" + m.group(2)))
+RX.append(("vendor_a", rb"(service vendor\.hwcomposer-3 /vendor/bin/hw/android\.hardware\.composer\.hwc3-service\.pixe)l(\n)",
+           lambda m: m.group(1) + b"X" + m.group(2)))
+RX.append(("vendor_a", rb'<hal format="aidl">\s*<name>com\.google\.hardware\.pixel\.display</name>\s*<version>\d+</version>\s*<fqname>IDisplay/default</fqname>\s*</hal>',
+           lambda m: re.sub(rb"[^\n]", b" ", m.group(0))))
 # ...and remove their VINTF declarations so nothing waits for them.
 for name, fq in ((b"authsecret", b"IAuthSecret/default"), (b"oemlock", b"IOemLock/default"),
                  (b"weaver", b"IWeaver/default"), (b"security.keymint", b"IKeyMintDevice/strongbox"),
