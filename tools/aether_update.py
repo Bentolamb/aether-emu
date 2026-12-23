@@ -8,7 +8,7 @@ Downloads the other files it needs from the repo.
 """
 import base64, json, os, subprocess, sys, urllib.request, zipfile
 
-REPO = "https://raw.githubusercontent.com/Bentolamb/aether-emu/bf52d4d0dd1cffa3d01b70e4771f499cbd995af7/"
+REPO = "https://raw.githubusercontent.com/Bentolamb/aether-emu/12b2fc9c4012075abfc1e907e2c5a0a534c91d61/"
 NEED = {"patch_vendor.py": "tools/patch_vendor.py", "install_keymint.py": "tools/install_keymint.py",
         "keymint.zip": "keymint.zip", "aether_screen.js": "aether_screen.js"}
 HOME = os.path.expanduser("~")
