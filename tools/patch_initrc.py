@@ -32,7 +32,6 @@ CLS = lambda m: m.group(1) + b"xarly_hal"
 RX = [
     ("vendor_a", rb"(service storageproxyd [^\n]*\n[^\n]*\n    class )early_hal", CLS),
     ("vendor_a", rb"(service vendor\.citadeld [^\n]*\n    class )early_hal", CLS),
-    ("vendor_a", rb"(service vendor\.keymint-trusty [^\n]*\n[^\n]*\n    class )early_hal", CLS),
     ("vendor_a", rb"(\n    )restart( storageproxyd\n)", lambda m: m.group(1) + b"#estart" + m.group(2)),
     ("vendor_a", rb"(\n    )start( bootanim\n)", lambda m: m.group(1) + b"#tart" + m.group(2)),
     ("system_a", rb"(\n    )onrestart( restart --only-if-running zygote\n)", lambda m: m.group(1) + b"#nrestart" + m.group(2)),
