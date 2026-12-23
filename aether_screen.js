@@ -1,4 +1,4 @@
-// Aether screen: a stage-sized display with a Screen/Terminal switch (top right).
+// Aether screen: a stage-sized display with a Screen/Terminal switch (top right, left of the command button).
 // TurboWarp: Add extension > Custom extension > File, and tick "Run without sandbox".
 // Frames: vm.runtime.aetherScreen.frame(rgba, width, height), rgba = width*height*4 bytes.
 (function (Scratch) {
@@ -17,7 +17,7 @@
   noSignal.style.cssText = "position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#888;font:14px sans-serif;";
   const button = document.createElement("button");
   button.tabIndex = -1;
-  button.style.cssText = "position:absolute;top:4px;right:4px;pointer-events:auto;font:12px sans-serif;" +
+  button.style.cssText = "position:absolute;top:12px;right:84px;pointer-events:auto;font:12px sans-serif;" +
     "padding:3px 8px;border:1px solid #888;border-radius:4px;background:#222;color:#fff;cursor:pointer;";
   panel.append(canvas, noSignal);
   root.append(panel, button);
