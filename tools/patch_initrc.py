@@ -5,8 +5,9 @@
 
 No KeyMint/Trusty exists in the emulator, so keystore2 and odsign never finish. init.rc waits on
 props they would set (keystore.module_hash.sent, odsign.key.done, odsign.verification.done).
-It also turns logcatd.rc into a logcat (warnings+, main/system/crash) -> kernel log -> UART service,
-so zygote/system_server errors become visible. vdc keymaster earlyBootEnded blocks ~2200 s of guest time (vold waits on dead keystore2); it becomes a setprop. We turn those waits into setprops and stop starting odsign. Safe to run twice.
+It also turns logcatd.rc into a logcat (warnings+, main/system/crash) -> console (UART) service,
+so zygote/system_server errors become visible. vdc keymaster earlyBootEnded blocks ~2200 s of guest time (vold waits on dead keystore2); it becomes a setprop. We turn those waits into setprops and stop starting odsign.
+It also stops netd restarts from killing zygote, and disables services for hardware we lack. Safe to run twice.
 """
 import struct, sys
 
@@ -19,9 +20,12 @@ EDITS = [
 ]
 
 import re
-LOGCAT = re.compile(rb"service logcatd /system/bin/logcatd [^\n]*\n    class late_start\n    disabled\n")
-LOGCAT_NEW = (b"service logcatd /system/bin/logcat -b main,system,crash -v threadtime *:W\n"
-              b"    seclabel u:r:init:s0\n    stdio_to_kmsg\n    class late_start\n    # disabl\n")
+# Matches logcatd.rc's service block, original or patched by an earlier version, to its last line.
+LOGCAT = re.compile(rb"service logcatd /system/bin/logcatd? [^\n]*\n(?:    [^\n]*\n)*?    oom_score_adjust -600\n")
+# user build: init may not run logcat itself, so use the shell domain (like the "console" service).
+LOGCAT_NEW = (b"service logcatd /system/bin/sh -c \"exec logcat -b main,system,crash -v brief *:W\"\n"
+              b"    class core\n    console\n    user shell\n    group log readproc\n"
+              b"    seclabel u:r:shell:s0\n")
 
 # (partition, regex, same-length replacement builder). Disables crash-looping HW services.
 CLS = lambda m: m.group(1) + b"xarly_hal"
@@ -32,7 +36,25 @@ RX = [
     ("vendor_a", rb"(\n    )restart( storageproxyd\n)", lambda m: m.group(1) + b"#estart" + m.group(2)),
     ("vendor_a", rb"(\n    )start( bootanim\n)", lambda m: m.group(1) + b"#tart" + m.group(2)),
     ("system_a", rb"(\n    )onrestart( restart --only-if-running zygote\n)", lambda m: m.group(1) + b"#nrestart" + m.group(2)),
+    # netd dies now and then; don't let that kill zygote (and system_server with it).
+    ("system_a", rb"(netd1shot above\n    )onrestart( restart zygote\n)", lambda m: m.group(1) + b"#nrestart" + m.group(2)),
 ]
+
+# Services for hardware that isn't emulated: break the executable path so init can't start them...
+for exe in (b"citadeld", b"android.hardware.weaver-service.citadel", b"android.hardware.oemlock-service.citadel",
+            b"android.hardware.authsecret-service.citadel", b"android.hardware.security.secretkeeper.trusty",
+            b"android.hardware.usb-service", b"android.hardware.thermal-service.pixel",
+            b"android.hardware.neuralnetworks@service-darwinn-aidl"):
+    RX.append(("vendor_a", rb"(service \S+ /vendor/bin/hw/)" + re.escape(exe) + rb"(\n)",
+               lambda m: m.group(0)[:-2] + b"X\n"))
+# ...and remove their VINTF declarations so nothing waits for them.
+for name, fq in ((b"authsecret", b"IAuthSecret/default"), (b"oemlock", b"IOemLock/default"),
+                 (b"weaver", b"IWeaver/default"), (b"security.keymint", b"IKeyMintDevice/strongbox"),
+                 (b"security.sharedsecret", b"ISharedSecret/strongbox"), (b"security.secretkeeper", b"ISecretkeeper/default"),
+                 (b"usb", b"IUsb/default"), (b"thermal", b"IThermal/default"), (b"neuralnetworks", b"IDevice/google-edgetpu")):
+    RX.append(("vendor_a", rb'<hal format="aidl">\s*<name>android\.hardware\.' + re.escape(name) +
+               rb"</name>\s*(?:<version>\d+</version>\s*)?<fqname>" + re.escape(fq) + rb"</fqname>\s*</hal>",
+               lambda m: re.sub(rb"[^\n]", b" ", m.group(0))))
 
 def partitions(f):
     f.seek(512); h = f.read(92)
@@ -66,8 +88,7 @@ def main():
         if m:
             old = m.group(0); new = LOGCAT_NEW
             if len(new) > len(old): sys.exit("logcat replacement too long")
-            # pad inside the first line so total length is unchanged
-            new = new.replace(b" *:W\n", b" *:W" + b" " * (len(old) - len(new)) + b"\n", 1)
+            new += b"\n" * (len(old) - len(new))  # keep the file length
             assert len(new) == len(old)
             buf[m.start():m.end()] = new; total += 1
             print("logcat -> UART service (logcatd.rc)  1 hit(s)")
