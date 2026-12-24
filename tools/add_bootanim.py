@@ -47,6 +47,9 @@ def label(img, path, out):
     dfs(img, "ea_get -f %s %s security.selinux" % (out, path))
     if not os.path.isfile(out) or not os.path.getsize(out): sys.exit("no SELinux label on %s; nothing was changed" % path)
 
+def exists(img, path):
+    return "Inode:" in run("debugfs", "-R", "stat " + path, img).stdout
+
 def main():
     if len(sys.argv) != 3: sys.exit(__doc__)
     disk, product = sys.argv[1:]
@@ -70,7 +73,7 @@ def main():
 
     # vendor: the files
     label(vimg, "/etc/vintf/manifest.xml", j("vlabel"))
-    cmds = ["mkdir /media", "sif /media mode 040755", "ea_set -f %s /media security.selinux" % j("vlabel"), "cd /media"]
+    cmds = ([] if exists(vimg, "/media") else ["mkdir /media"]) + ["sif /media mode 040755", "ea_set -f %s /media security.selinux" % j("vlabel"), "cd /media"]
     for name in found:
         cmds += ["rm " + name, "write %s %s" % (j(name), name), "sif %s mode 0100644" % name,
                  "sif %s uid 0" % name, "sif %s gid 0" % name, "ea_set -f %s %s security.selinux" % (j("vlabel"), name)]
@@ -84,10 +87,11 @@ def main():
 
     # system: one link. A short link takes no data block, so the shared-blocks layout stays as it is.
     label(simg, "/product", j("slabel"))
-    shared = flags(simg) & 0x4000
-    if shared: shared_flag(simg, False)
-    dfs(simg, "symlink /product/media /vendor/media", "ea_set -f %s /product/media security.selinux" % j("slabel"), write=True)
-    if shared: shared_flag(simg, True)
+    if not exists(simg, "/product/media"):
+        shared = flags(simg) & 0x4000
+        if shared: shared_flag(simg, False)
+        dfs(simg, "symlink /product/media /vendor/media", "ea_set -f %s /product/media security.selinux" % j("slabel"), write=True)
+        if shared: shared_flag(simg, True)
     out = run("debugfs", "-R", "stat /product/media", simg).stdout
     if 'Fast link dest: "/vendor/media"' not in out: sys.exit("could not create the link in system (no free inode?); disk.bin was not changed")
 
