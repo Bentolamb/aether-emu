@@ -399,6 +399,8 @@ static inline uint32_t pl011_id(uint64_t off) {
     }
 }
 
+#include "virtio_gpu.h"
+
 static uint64_t mem_read(uint64_t va, uint32_t nb, uint32_t eff_el = cur_el) {
     if (nb > 8U) nb = 8U;
     if (((va & 0xFFFULL) + nb) > 0x1000ULL && nb > 1U) {
@@ -421,6 +423,7 @@ static uint64_t mem_read(uint64_t va, uint32_t nb, uint32_t eff_el = cur_el) {
     if (pa >= RAM_BASE && pa < ram_end && (ram_end - pa) >= nb) {
         return read_small(ram.data() + (pa - RAM_BASE), nb);
     }
+    if (pa >= vgpu::BASE && pa < vgpu::END) return vgpu::read(pa - vgpu::BASE);
     if (pa >= UART_BASE && pa < UART_END) {
         uint64_t off = pa - UART_BASE;
         if (off == 0x000) { // DR
@@ -453,6 +456,7 @@ static uint64_t mem_read(uint64_t va, uint32_t nb, uint32_t eff_el = cur_el) {
                 uart_irq_active = true;
                 return UART_INTID;
             }
+            if (vgpu::irq_pending()) { vgpu::irq_active = true; return vgpu::INTID; }
             return 0x3FF;
         }
         return gicc_regs[(off >> 2) & 0x3FFF];
@@ -482,6 +486,7 @@ static void mem_write(uint64_t va, uint64_t val, uint32_t nb, uint32_t eff_el = 
         write_small(ram.data() + (pa - RAM_BASE), val, nb);
         return;
     }
+    if (pa >= vgpu::BASE && pa < vgpu::END) { vgpu::write(pa - vgpu::BASE, static_cast<uint32_t>(val)); return; }
     if (pa >= UART_BASE && pa < UART_END) {
         uint64_t off = pa - UART_BASE;
         if (off == 0x000) {
@@ -507,8 +512,13 @@ static void mem_write(uint64_t va, uint64_t val, uint32_t nb, uint32_t eff_el = 
         uint64_t off = pa - GICD_BASE;
         if (off == 0x100) gicd_isenabler0 |= static_cast<uint32_t>(val);
         else if (off == 0x180) gicd_isenabler0 &= ~static_cast<uint32_t>(val);
-        else if (off == 0x104) { if (val & 2ULL) { gicd_isenabler0 |= (1U << 1); uart_gic_enabled = true; } }
-        else if (off == 0x184) { if (val & 2ULL) { gicd_isenabler0 &= ~(1U << 1); uart_gic_enabled = false; } }
+        else if (off == 0x104) {
+            if (val & 2ULL) { gicd_isenabler0 |= (1U << 1); uart_gic_enabled = true; }
+            if (val & (1ULL << 16)) vgpu::gic_enabled = true; // INTID 48
+        } else if (off == 0x184) {
+            if (val & 2ULL) { gicd_isenabler0 &= ~(1U << 1); uart_gic_enabled = false; }
+            if (val & (1ULL << 16)) vgpu::gic_enabled = false;
+        }
         else gicd_regs[(off >> 2) & 0x3FFF] = static_cast<uint32_t>(val);
         return;
     }
@@ -518,6 +528,7 @@ static void mem_write(uint64_t va, uint64_t val, uint32_t nb, uint32_t eff_el = 
             uint32_t irq_id = static_cast<uint32_t>(val & 0x3FFULL);
             if (irq_id == 27U) timer_active = false;
             if (irq_id == UART_INTID) uart_irq_active = false;
+            if (irq_id == vgpu::INTID) vgpu::irq_active = false;
             return;
         }
         gicc_regs[(off >> 2) & 0x3FFF] = static_cast<uint32_t>(val);
@@ -643,7 +654,7 @@ static bool wasm_halted = false;
 
 
 static __attribute__((always_inline)) inline int aeot_step_once(std::string& stop_reason) {
-    if (!(daif & 0x80ULL) && sr_vals[SR(3,0,12,0,0)] != 0 && (timer_irq_pending() || uart_irq_pending())) {
+    if (!(daif & 0x80ULL) && sr_vals[SR(3,0,12,0,0)] != 0 && (timer_irq_pending() || uart_irq_pending() || vgpu::irq_pending())) {
         take_irq();
     }
     bool fetched = false;
@@ -772,7 +783,7 @@ static __attribute__((always_inline)) inline int aeot_step_once(std::string& sto
                     }
                 } else if (op0 == 0U && crn == 2U && op1 == 3U && rt == 31U) {
                     if (crm == 0U && op2 == 3U) {
-                        if (!timer_irq_pending() && !uart_irq_pending() &&
+                        if (!timer_irq_pending() && !uart_irq_pending() && !vgpu::irq_pending() &&
                             (cntv_ctl & 1ULL) && !(cntv_ctl & 2ULL) && cntvct() < cntv_cval) {
                             uint64_t delta = cntv_cval - cntvct();
                             timer_skip += (delta > 24000000ULL) ? 24000000ULL : delta;
@@ -1309,6 +1320,7 @@ void aeot_init(uint64_t max_steps) {
     wasm_tx_buf.clear();
     uart_ris = 0; uart_imsc = 0; uart_irq_active = false; uart_gic_enabled = false;
     gicd_isenabler0 = 0; uart_bytes = 0; steps = 0;
+    vgpu::reset();
     sp_el0 = 0; sp_el1 = 0; spsel = 1; cur_el = 1;
     fn = fz = fc = fv = 0; daif = 0x3C0ULL; mmu_on = false;
     excl_addr = M64; excl_valid = false; wfi_streak = 0;
@@ -1373,6 +1385,16 @@ void aeot_uart_push(const uint8_t* data, uint32_t len) {
         uart_rx_fifo.push_back(b);
     }
     uart_ris |= 0x10U;
+}
+
+// Screen: serial changes on every flush. Copy returns the bytes written (RGBA), 0 if there is no picture.
+uint32_t aeot_fb_serial() { return vgpu::fb_serial; }
+uint32_t aeot_fb_width() { return vgpu::fb_w; }
+uint32_t aeot_fb_height() { return vgpu::fb_h; }
+uint32_t aeot_fb_copy(uint8_t* out, uint32_t max_len) {
+    if (!out || vgpu::fb.empty() || vgpu::fb.size() > max_len) return 0;
+    std::memcpy(out, vgpu::fb.data(), vgpu::fb.size());
+    return static_cast<uint32_t>(vgpu::fb.size());
 }
 
 uint32_t aeot_uart_pop(uint8_t* out, uint32_t max_len) {

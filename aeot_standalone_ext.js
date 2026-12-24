@@ -243,6 +243,27 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB2AIzYAF+AGABfgF+YAF/AGAAAGADfn5+AX5gAX4Bf
       this.dirty = true;
     }
 
+    // Hand a new picture from the virtual graphics card to the Aether screen extension.
+    _drainScreen() {
+      const core = this.core;
+      const screen = Scratch.vm && Scratch.vm.runtime.aetherScreen;
+      if (!screen || typeof core._aeot_fb_serial !== "function") return;
+      const serial = core._aeot_fb_serial() >>> 0;
+      if (!serial || serial === this._fbSerial) return;
+      const width = core._aeot_fb_width() >>> 0, height = core._aeot_fb_height() >>> 0;
+      const size = width * height * 4;
+      const ptr = Number(core._malloc(size));
+      if (!ptr) return;
+      try {
+        if ((core._aeot_fb_copy(BigInt(ptr), size) >>> 0) === size) {
+          screen.frame(core.HEAPU8.subarray(ptr, ptr + size), width, height);
+          this._fbSerial = serial;
+        }
+      } finally {
+        core._free(ptr);
+      }
+    }
+
     _drainUart() {
       if (!this.ready || !this.core || !this._uartBufPtr) return;
       const cap = 4096;
@@ -485,6 +506,7 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB2AIzYAF+AGABfgF+YAF/AGAAAGADfn5+AX5gAX4Bf
 
         this.status = "2/6 Initializing CPU & RAM...";
         this._callInit(0);
+        this._fbSerial = 0;
 
         let maxEnd = 0x40000000 + 0x10000000;
         const bump = (base, size) => { if (size > 0) maxEnd = Math.max(maxEnd, base + size); };
@@ -547,6 +569,7 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB2AIzYAF+AGABfgF+YAF/AGAAAGADfn5+AX5gAX4Bf
         const budget = Math.max(1, Math.floor(Number(args.CYCLES) || 1));
         const code = this._callStep(budget);
         this._drainUart();
+        this._drainScreen();
         const curSteps = this.totalSteps();
         const isHalted = (code === 2) || (typeof this.core._aeot_halted === "function" && this.core._aeot_halted() === 1);
         if (isHalted) {
