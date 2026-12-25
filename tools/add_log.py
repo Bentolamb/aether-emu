@@ -18,6 +18,10 @@ RC = b"""service aether_log /system/bin/logcat -b crash,main,system -v brief *:E
     user logd
     group log
     seclabel u:r:shell:s0
+
+# "core" only starts at the boot stage, which comes after SurfaceFlinger: start it earlier by hand.
+on late-fs
+    start aether_log
 """
 LIKE = "/etc/init/android.hardware.graphics.allocator2-aidl-service.rc"
 
