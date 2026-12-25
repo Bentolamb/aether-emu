@@ -11,6 +11,7 @@
 #include <fstream>
 #include <stdexcept>
 #include <string>
+#include <limits>
 #include <vector>
 
 static const char* IMAGE_PATH =
@@ -595,6 +596,7 @@ static inline void set_fp_nzcv(bool n, bool z, bool c, bool v) {
 }
 
 #include "neon_ops.h"
+#include "asimd.h"
 
 static void init_sysreg(uint32_t key, uint64_t val) {
     sr_vals[key] = val;
@@ -1179,7 +1181,7 @@ static __attribute__((always_inline)) inline int aeot_step_once(std::string& sto
                 if (wb) w_reg(rn, static_cast<uint64_t>(static_cast<int64_t>(base) + imm9) & M64, 1, true);
             }
         } else if ((top4 & 0b0111U) == 0b0111U) { // Data Processing - SIMD & FP
-            if (!exec_scalar_fp(w)) {
+            if (!exec_asimd(w) && !exec_scalar_fp(w)) {
                 if (!exec_neon(w)) {
                     static uint32_t unimpl_logged = 0;
                     if (unimpl_logged < 64U) {
