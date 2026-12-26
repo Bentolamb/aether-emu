@@ -127,8 +127,9 @@ static bool timer_active = false;
 static constexpr size_t TLB_SIZE = 16384;
 static TlbEntry tlb[TLB_SIZE] = {};
 static uint64_t tlb_gen = 1;
-static uint64_t fetch_cache_page = M64, fetch_cache_pa = 0, fetch_cache_gen = 0;
-static bool fetch_cache_el0_ok = false, fetch_cache_el1_ok = false;
+// One-entry instruction fetch cache. key = page address | current EL << 2 (bits 0-1 stay, so a misaligned pc never hits).
+static uint64_t fetch_key = M64, fetch_gen = 0;
+static const uint8_t* fetch_host = nullptr;
 static bool mmu_on = false;
 static uint64_t excl_addr = M64;
 static bool excl_valid = false;
@@ -538,32 +539,19 @@ static void mem_write(uint64_t va, uint64_t val, uint32_t nb, uint32_t eff_el = 
 }
 
 static inline uint32_t fetch_insn(uint64_t va) {
-    uint64_t page = va >> 12;
-    if (__builtin_expect(mmu_on && fetch_cache_gen == tlb_gen && fetch_cache_page == page, 1)) {
-        bool ok = cur_el ? fetch_cache_el1_ok : fetch_cache_el0_ok;
-        if (__builtin_expect(ok, 1)) {
-            uint64_t pa = fetch_cache_pa | (va & 0xFFFULL);
-            if (__builtin_expect(pa >= RAM_BASE && pa < ram_end && (ram_end - pa) >= 4, 1)) {
-                uint32_t w;
-                std::memcpy(&w, ram.data() + (pa - RAM_BASE), 4);
-                return w;
-            }
-        }
+    const uint64_t key = (va & ~0xFFCULL) | (uint64_t(cur_el) << 2);
+    uint32_t w;
+    if (__builtin_expect(key == fetch_key && fetch_gen == tlb_gen, 1)) {
+        std::memcpy(&w, fetch_host + (va & 0xFFFULL), 4);
+        return w;
     }
     uint64_t pa = translate(va, true, false, cur_el);
-    if (mmu_on) {
-        TlbEntry& e = tlb[page & (TLB_SIZE - 1)];
-        if (e.gen == tlb_gen && e.page == page) {
-            fetch_cache_page = page;
-            fetch_cache_pa = e.pa_base;
-            fetch_cache_gen = tlb_gen;
-            bool el0_ok = (e.ap == 1 || e.ap == 3);
-            fetch_cache_el0_ok = el0_ok && !e.uxn;
-            fetch_cache_el1_ok = !(e.pxn || el0_ok);
-        }
-    }
     if (pa >= RAM_BASE && pa < ram_end && (ram_end - pa) >= 4) {
-        uint32_t w;
+        const uint64_t page_pa = pa & ~0xFFFULL;
+        // Only reached when translate() allowed this EL to execute here. Cache it while the MMU is on.
+        if (mmu_on && !(va & 3ULL) && page_pa >= RAM_BASE && (ram_end - page_pa) >= 0x1000ULL) {
+            fetch_key = key; fetch_gen = tlb_gen; fetch_host = ram.data() + (page_pa - RAM_BASE);
+        }
         std::memcpy(&w, ram.data() + (pa - RAM_BASE), 4);
         return w;
     }
@@ -759,7 +747,7 @@ static __attribute__((always_inline)) inline int aeot_step_once(std::string& sto
                             if (key == SR(3, 0, 1, 0, 0)) {
                                 bool new_mmu = (val & 1ULL) != 0;
                                 if (new_mmu != mmu_on) {
-                                    mmu_on = new_mmu;
+                                    mmu_on = new_mmu; fetch_key = M64;
                                     tlb_flush();
                                 }
                             } else if (key == SR(3, 0, 2, 0, 0) || key == SR(3, 0, 2, 0, 1) || key == SR(3, 0, 2, 0, 2)) {
@@ -1329,8 +1317,7 @@ void aeot_init(uint64_t max_steps) {
     cntv_ctl = 0; cntv_cval = 0; timer_skip = 0; timer_active = false;
     cntvct_jitter_acc = 0; cntvct_rng_state = 0x9E3779B97F4A7C15ULL;
     hist_pos = 0; hist_cnt = 0; pc = RAM_BASE;
-    fetch_cache_page = M64; fetch_cache_gen = 0; fetch_cache_pa = 0;
-    fetch_cache_el0_ok = fetch_cache_el1_ok = false;
+    fetch_key = M64; fetch_gen = 0; fetch_host = nullptr;
     init_sysreg(SR(3,0,0,0,0), 0x411FD070ULL);
     init_sysreg(SR(3,0,0,0,5), 0x80000000ULL);
     init_sysreg(SR(3,0,0,4,0), 0x11ULL);
@@ -1359,6 +1346,7 @@ int aeot_set_ram_size(uint64_t size) {
     if (size <= ram_size) return 0;
     try {
         ram.resize(static_cast<size_t>(size), 0);
+        fetch_key = M64;
     } catch (...) {
         return -2;
     }

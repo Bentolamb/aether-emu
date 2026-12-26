@@ -165,6 +165,8 @@ static inline uint64_t v_ashr1_i64(int64_t d) {
 }
 
 static bool exec_neon_ldst(uint32_t w) {
+    // Cheap exit for plain integer/FP loads and stores: only bits 29:24 = 08, 0C, 0D, 19 or 38 can match below.
+    if (!((0x0100000002003100ULL >> ((w >> 24) & 63U)) & 1ULL)) return false;
     // 1. Multiple structures: LD1..4 / ST1..4 (0x0Cxxxxxx)
     if ((w & 0xBF200000U) == 0x0C000000U) {
         uint32_t Q = (w >> 30) & 1U, WB = (w >> 23) & 1U, L = (w >> 22) & 1U;
