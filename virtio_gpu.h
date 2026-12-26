@@ -31,7 +31,8 @@ static inline uint8_t* mem(uint64_t pa, uint64_t len) {
 template <class T> static T get(const uint8_t* p) { T v; std::memcpy(&v, p, sizeof v); return v; }
 template <class T> static void put(uint8_t* p, T v) { std::memcpy(p, &v, sizeof v); }
 
-static bool swaps_red_blue(uint32_t f) { return f == 1 || f == 2; }          // BGRA / BGRX
+// Android draws RGBA into dumb buffers, which the guest kernel always declares as BGRX (2): those must not be swapped.
+static bool swaps_red_blue(uint32_t f) { return f == 1; }                    // BGRA
 static bool known_format(uint32_t f) { return f == 1 || f == 2 || f == 67 || f == 134; } // plus RGBA / RGBX
 
 static void present(const Res& r, uint32_t x, uint32_t y, uint32_t w, uint32_t h) {
