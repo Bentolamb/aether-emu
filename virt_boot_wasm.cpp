@@ -171,18 +171,20 @@ static uint64_t hist_cnt = 0;
 
 static uint64_t cntvct_jitter_acc = 0;
 static uint64_t cntvct_rng_state = 0x9E3779B97F4A7C15ULL;
-#ifndef AEOT_TICKS_PER_STEP
-#define AEOT_TICKS_PER_STEP 4ULL
+// Guest clock: one 24 MHz tick per 2 instructions, so the guest sees a 48 MIPS CPU. A slower guest clock (more
+// instructions per tick) gives Android's timeouts more work time: at 6 MIPS netd gave up on iptables and restarted forever.
+#ifndef AEOT_STEPS_PER_TICK
+#define AEOT_STEPS_PER_TICK 2ULL
 #endif
 // Side-effect free counter used for internal timer comparisons (evaluated every step).
-static inline uint64_t cntvct_raw() { return steps * AEOT_TICKS_PER_STEP + timer_skip + cntvct_jitter_acc; }
+static inline uint64_t cntvct_raw() { return steps / AEOT_STEPS_PER_TICK + timer_skip + cntvct_jitter_acc; }
 // Guest-visible counter read: adds a little jitter (entropy for crng) per guest read only.
 static inline uint64_t cntvct() {
     uint64_t x = cntvct_rng_state;
     x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
     cntvct_rng_state = x;
     cntvct_jitter_acc += ((x * 0x2545F4914F6CDD1DULL) >> 58) & 0x3FULL;
-    return steps * AEOT_TICKS_PER_STEP + timer_skip + cntvct_jitter_acc;
+    return steps / AEOT_STEPS_PER_TICK + timer_skip + cntvct_jitter_acc;
 }
 static inline bool timer_line() { return (cntv_ctl & 1ULL) && !(cntv_ctl & 2ULL) && (cntvct_raw() >= cntv_cval); }
 static inline uint64_t cntv_ctl_read() {
