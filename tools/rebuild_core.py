@@ -76,6 +76,10 @@ def update_sb3(sb3):
                 if "aeotStandalone" not in j.get("extensionURLs", {}):
                     sys.exit("sb3 has no extensionURLs.aeotStandalone")
                 j["extensionURLs"]["aeotStandalone"] = url
+                screen = ROOT / "aether_screen.js"
+                if screen.exists() and "aetherScreen" in j["extensionURLs"]:
+                    j["extensionURLs"]["aetherScreen"] = "data:text/javascript;base64," + base64.b64encode(screen.read_bytes()).decode("ascii")
+                    print("updated the screen extension")
                 data = json.dumps(j, separators=(",", ":")).encode("utf-8")
             zo.writestr(it, data)
     print("wrote", out)

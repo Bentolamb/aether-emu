@@ -32,7 +32,8 @@
   button.addEventListener("mousedown", (e) => e.preventDefault());
   button.addEventListener("click", () => show(!shown));
   show(false);
-  renderer.addOverlay(root, "scale-centered");
+  // "scale" starts at the stage's top left corner; "scale-centered" would start at its middle.
+  renderer.addOverlay(root, "scale");
 
   function frame(rgba, width, height) {
     if (canvas.width !== width || canvas.height !== height) { canvas.width = width; canvas.height = height; }
