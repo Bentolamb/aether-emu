@@ -18,7 +18,7 @@ import build_disk, patch_vendor as pv
 KEEP = {"app": ("WebViewGoogle", "TrichromeLibrary", "LatinIMEGooglePrebuilt"),
         "priv-app": ("SetupWizard", "PrebuiltGmsCore")}
 DROP = ["tts", "wallpaper", "usr/srec", "etc/ambient"]
-WINDOW = 0x108000000 - 0x60000000          # the disk must end before the guest's second RAM bank
+DISK_BASE, LIMIT = 0x60000000, 0x40000000 + (8 << 30)   # the core is built with an 8 GB maximum
 SS = 512
 
 def run(*cmd, ok=(0,)):
@@ -62,11 +62,18 @@ def trim_product(src, work, keep_apex):
                 for n in os.listdir(full):
                     x = os.path.join(full, n)
                     shutil.rmtree(x) if os.path.isdir(x) and not os.path.islink(x) else os.remove(x)
+        print("what is in it (MB):")
+        subprocess.run("du -xsm * app/* priv-app/* | sort -rn | head -20", shell=True, cwd=mnt)
     finally:
         run("umount", mnt)
     print("shrinking")
     run("e2fsck", "-fy", img, ok=(0, 1))
-    run("resize2fs", "-M", img)
+    last = 0
+    for _ in range(6):                     # one pass of -M usually stops well short of the minimum
+        run("resize2fs", "-M", img)
+        if os.path.getsize(img) == last: break
+        last = os.path.getsize(img)
+        run("e2fsck", "-fy", img, ok=(0, 1))
     run("e2fsck", "-fn", img)
     return img
 
@@ -87,8 +94,6 @@ def append_partition(disk, img, name="product_a"):
         start = (last + 2048) // 2048 * 2048
         sectors = ((os.path.getsize(img) + SS - 1) // SS + 2047) // 2048 * 2048
         total = (start + sectors + 2048 + 33 + 4095) // 4096 * 4096
-        if total * SS > WINDOW:
-            sys.exit("the disk would be %d MB, over the %d MB limit; send me this message" % (total * SS >> 20, WINDOW >> 20))
         f.truncate(start * SS); f.truncate(total * SS)
         f.seek(start * SS)
         with open(img, "rb") as s: shutil.copyfileobj(s, f, 1 << 22)
@@ -135,7 +140,7 @@ def patch_dtb(src, dst, disk_size, initrd_len):
     d = bytearray(open(src, "rb").read())
     if d[:4] != b"\xd0\x0d\xfe\xed": sys.exit(src + " is not a DTB")
     pos, strings = struct.unpack_from(">II", d, 8)
-    node, start, done = "", None, set()
+    node, start, done, high_at = "", None, set(), None
     while True:
         tok = struct.unpack_from(">I", d, pos)[0]; pos += 4
         if tok == 1:
@@ -145,12 +150,20 @@ def patch_dtb(src, dst, disk_size, initrd_len):
             name = d[strings + off:d.index(0, strings + off)].decode()
             if node.startswith("pmem@") and name == "reg" and n == 16:
                 struct.pack_into(">Q", d, pos + 8, disk_size); done.add("pmem")
+            if node.startswith("memory@") and name == "reg" and n == 32: high_at = pos + 16
             if name == "linux,initrd-start": start = int.from_bytes(d[pos:pos + n], "big")
             if name == "linux,initrd-end" and start is not None:
                 d[pos:pos + n] = (start + initrd_len).to_bytes(n, "big"); done.add("initrd")
             pos = (pos + n + 3) & ~3
         elif tok == 9: break
     if "pmem" not in done: sys.exit("no pmem node in the DTB; use the aether.dtb you boot with")
+    if high_at:                            # second RAM bank: keep it above the disk
+        old, size = struct.unpack_from(">QQ", d, high_at)
+        base = max(old, (DISK_BASE + disk_size + 0x7FFFFFF) & ~0x7FFFFFF)
+        if base + size > LIMIT: sys.exit("disk plus RAM would pass the core's 8 GB; send me this message")
+        struct.pack_into(">Q", d, high_at, base)
+        print("second RAM bank: %#x -> %#x; the core now allocates %d MB" % (old, base, (base + size - 0x40000000) >> 20))
+    elif DISK_BASE + disk_size > LIMIT: sys.exit("disk too large")
     open(dst, "wb").write(d)
 
 def main():
