@@ -176,7 +176,7 @@ def main():
     if open(initrd, "rb").read(6) != b"070701": sys.exit(initrd + " is not an uncompressed cpio")
     out = os.path.dirname(os.path.abspath(disk))
     ndisk, ndtb, nrd = (os.path.join(out, n) for n in ("disk_product.bin", "aether_product.dtb", "initrd_product.cpio"))
-    work = tempfile.mkdtemp()
+    work = tempfile.mkdtemp(dir=os.environ.get("TMPDIR", "/var/tmp"))   # /tmp is often RAM-backed
     img = trim_product(product, work, "--keep-apex" in sys.argv)
     print("product partition: %d MB" % (os.path.getsize(img) >> 20))
     print("building disk_product.bin")
