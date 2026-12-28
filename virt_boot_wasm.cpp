@@ -1295,9 +1295,16 @@ int main(int argc, char** argv) {
 
 
 #ifdef AEOT_WASM
+#ifdef __EMSCRIPTEN__
+#include "jit.h"
+#endif
+
 extern "C" {
 
 void aeot_init(uint64_t max_steps) {
+#ifdef __EMSCRIPTEN__
+    jit::flush();
+#endif
     ram_size = RAM_DEFAULT_SIZE;
     ram_end = RAM_BASE + ram_size;
     ram.assign(static_cast<size_t>(ram_size), 0);
@@ -1339,6 +1346,9 @@ void aeot_init(uint64_t max_steps) {
 }
 
 int aeot_set_ram_size(uint64_t size) {
+#ifdef __EMSCRIPTEN__
+    jit::flush();
+#endif
     // Grow (never shrink) the guest RAM region from RAM_BASE upward, preserving
     // any already-loaded boot blobs in the first ram_size bytes.
     constexpr uint64_t MAX_RAM_SIZE = 0x1C0000000ULL;  // 7 GiB; needs -sMAXIMUM_MEMORY=8gb
@@ -1400,6 +1410,22 @@ uint32_t aeot_uart_pop(uint8_t* out, uint32_t max_len) {
 uint32_t aeot_step(uint32_t budget) {
     if (wasm_halted) return 2;
     uint32_t ran = 0;
+#ifdef __EMSCRIPTEN__
+    if (jit::on && wasm_max_steps == 0) {
+        while (ran < budget) {
+            const uint32_t n = jit::run();
+            if (n) { ran += n; continue; }
+            // Interpret up to the end of this basic block; the next one is where compiled code can start.
+            uint64_t next;
+            do {
+                next = pc + 4;
+                if (aeot_step_once(wasm_last_reason) != 0) { wasm_halted = true; return 2; }
+                ++ran;
+            } while (pc == next && ran < budget);
+        }
+        return 0;
+    }
+#endif
     if (wasm_max_steps == 0) {
         while (ran < budget) {
             if (aeot_step_once(wasm_last_reason) != 0) {
@@ -1439,5 +1465,11 @@ uint32_t aeot_pc_hi() { return static_cast<uint32_t>(pc >> 32); }
 uint32_t aeot_steps_lo() { return static_cast<uint32_t>(steps & 0xFFFFFFFFULL); }
 uint32_t aeot_steps_hi() { return static_cast<uint32_t>(steps >> 32); }
 uint32_t aeot_halted() { return wasm_halted ? 1U : 0U; }
+#ifdef __EMSCRIPTEN__
+void aeot_jit_set(uint32_t enable) { jit::on = enable != 0; }
+uint32_t aeot_jit_on() { return jit::on ? 1U : 0U; }
+uint32_t aeot_jit_blocks() { return static_cast<uint32_t>(jit::compiled); }
+uint32_t aeot_jit_share() { return steps ? static_cast<uint32_t>(jit::insns * 100 / steps) : 0U; }
+#endif
 }
 #endif
