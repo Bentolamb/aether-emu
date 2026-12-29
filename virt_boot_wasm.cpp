@@ -1295,6 +1295,7 @@ int main(int argc, char** argv) {
 
 
 #ifdef AEOT_WASM
+#include "dec.h"
 #ifdef __EMSCRIPTEN__
 #include "jit.h"
 #endif
@@ -1302,6 +1303,7 @@ int main(int argc, char** argv) {
 extern "C" {
 
 void aeot_init(uint64_t max_steps) {
+    dec::flush();
 #ifdef __EMSCRIPTEN__
     jit::flush();
 #endif
@@ -1346,6 +1348,7 @@ void aeot_init(uint64_t max_steps) {
 }
 
 int aeot_set_ram_size(uint64_t size) {
+    dec::flush();
 #ifdef __EMSCRIPTEN__
     jit::flush();
 #endif
@@ -1411,21 +1414,28 @@ uint32_t aeot_step(uint32_t budget) {
     if (wasm_halted) return 2;
     uint32_t ran = 0;
 #ifdef __EMSCRIPTEN__
-    if (jit::on && wasm_max_steps == 0) {
+    const bool use_jit = jit::on;
+#else
+    const bool use_jit = false;
+#endif
+    if ((use_jit || dec::on) && wasm_max_steps == 0) {
         while (ran < budget) {
-            const uint32_t n = jit::run();
+            uint32_t n = 0;
+#ifdef __EMSCRIPTEN__
+            if (use_jit) n = jit::run();
+#endif
+            if (!n && dec::on) n = dec::run();
             if (n) { ran += n; continue; }
-            // Interpret up to the end of this basic block; the next one is where compiled code can start.
+            // Interpret one instruction, or without the decode cache the rest of this basic block.
             uint64_t next;
             do {
                 next = pc + 4;
                 if (aeot_step_once(wasm_last_reason) != 0) { wasm_halted = true; return 2; }
                 ++ran;
-            } while (pc == next && ran < budget);
+            } while (!dec::on && pc == next && ran < budget);
         }
         return 0;
     }
-#endif
     if (wasm_max_steps == 0) {
         while (ran < budget) {
             if (aeot_step_once(wasm_last_reason) != 0) {
@@ -1465,6 +1475,9 @@ uint32_t aeot_pc_hi() { return static_cast<uint32_t>(pc >> 32); }
 uint32_t aeot_steps_lo() { return static_cast<uint32_t>(steps & 0xFFFFFFFFULL); }
 uint32_t aeot_steps_hi() { return static_cast<uint32_t>(steps >> 32); }
 uint32_t aeot_halted() { return wasm_halted ? 1U : 0U; }
+void aeot_dec_set(uint32_t enable) { dec::on = enable != 0; }
+uint32_t aeot_dec_on() { return dec::on ? 1U : 0U; }
+uint32_t aeot_dec_share() { return steps ? static_cast<uint32_t>(dec::insns * 100 / steps) : 0U; }
 #ifdef __EMSCRIPTEN__
 void aeot_jit_set(uint32_t enable) { jit::on = enable != 0; }
 uint32_t aeot_jit_on() { return jit::on ? 1U : 0U; }
