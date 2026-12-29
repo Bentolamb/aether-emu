@@ -92,7 +92,7 @@ The newest work lives on the [`android-boot`](https://github.com/Bentolamb/aethe
 
 # How can I use it?
 
-There is currently no available release for Aether. It is still in the works.
+There is currently no available release for Aether. It is still in the works, with a release expected between January and February 2027.
 
 # Releases
 
