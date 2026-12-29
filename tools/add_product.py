@@ -5,11 +5,11 @@
 
 Run it on the files you boot now (after install_gfx.py, add_art_props.py, drop_lights.py). The originals are
 not changed; it writes disk_product.bin, aether_product.dtb and initrd_product.cpio next to disk.bin.
-Keeps: settings, overlays, fonts, media, WebView, TrichromeLibrary, the keyboard, SetupWizard and GmsCore.
+Keeps: settings, overlays, fonts, media, WebView, TrichromeLibrary, the keyboard, SetupWizard and Play services.
 Needs patch_vendor.py and build_disk.py next to it, about 8 GB free in WSL, and e2fsprogs.
-Add --keep-apex to also keep /product/apex.
+Add --keep-apex to keep every APEX in /product/apex, not only Play services.
 """
-import os, shutil, struct, subprocess, sys, tempfile, uuid, zlib
+import gzip, os, shutil, struct, subprocess, sys, tempfile, uuid, zlib
 
 here = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, here)
@@ -51,31 +51,73 @@ def trim_product(src, work, keep_apex):
         for top, names in KEEP.items():
             d = os.path.join(mnt, top); seen = set()
             for n in os.listdir(d):
-                hit = [k for k in names if n.startswith(k) and not n.endswith("-Stub")]
+                hit = [k for k in names if n.startswith(k) and not n.endswith("-Stub")]   # stubs not needed: unpack() below
                 if hit: seen.update(hit)
                 else: shutil.rmtree(os.path.join(d, n))
             for k in names:
                 if k not in seen: print("warning: no %s/%s* in product.img" % (top, k))
-        for p in DROP + ([] if keep_apex else ["apex"]):
+        unpack(mnt)
+        for p in DROP:
             full = os.path.join(mnt, p)
             if os.path.isdir(full):
                 for n in os.listdir(full):
                     x = os.path.join(full, n)
                     shutil.rmtree(x) if os.path.isdir(x) and not os.path.islink(x) else os.remove(x)
+        apex = os.path.join(mnt, "apex")     # Play services itself lives here
+        if os.path.isdir(apex) and not keep_apex:
+            for n in os.listdir(apex):
+                if not n.startswith("com.google.android.gmssystem"): os.remove(os.path.join(apex, n))
+        if not any(n.startswith("com.google.android.gmssystem") for n in (os.listdir(apex) if os.path.isdir(apex) else [])):
+            print("warning: no Play services APEX in product.img")
         print("what is in it (MB):")
         subprocess.run("du -xsm * app/* priv-app/* | sort -rn | head -20", shell=True, cwd=mnt)
     finally:
         run("umount", mnt)
-    print("shrinking")
-    run("e2fsck", "-fy", img, ok=(0, 1))
-    last = 0
-    for _ in range(6):                     # one pass of -M usually stops well short of the minimum
-        run("resize2fs", "-M", img)
-        if os.path.getsize(img) == last: break
-        last = os.path.getsize(img)
-        run("e2fsck", "-fy", img, ok=(0, 1))
-    run("e2fsck", "-fn", img)
+    print("rebuilding it compactly")
+    small = os.path.join(work, "small.img")
+    out = os.path.join(work, "mnt2"); os.mkdir(out)
+    run("mount", "-o", "loop,ro", img, mnt)
+    try:
+        used = sum(os.lstat(os.path.join(d, n)).st_blocks * 512 for d, ds, fs in os.walk(mnt) for n in ds + fs)
+        with open(small, "wb") as f: f.truncate((used * 110 // 100 + (48 << 20)) >> 20 << 20)
+        run("mkfs.ext4", "-q", "-F", "-b", "4096", "-m", "0", "-O", "^has_journal", "-L", "product", small)
+        run("mount", "-o", "loop,rw", small, out)
+        try:
+            copy_tree(mnt, out)
+        finally:
+            run("umount", out)
+    finally:
+        run("umount", mnt)
+    run("e2fsck", "-fn", small)
+    os.remove(img)
+    img = small
     return img
+
+def copy_meta(src, dst):
+    st = os.lstat(src)
+    os.chown(dst, st.st_uid, st.st_gid, follow_symlinks=False)
+    if not os.path.islink(src): os.chmod(dst, st.st_mode & 0o7777)
+    for name in os.listxattr(src, follow_symlinks=False):     # SELinux labels live here
+        os.setxattr(dst, name, os.getxattr(src, name, follow_symlinks=False), follow_symlinks=False)
+    os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
+
+def copy_tree(src, dst):
+    for name in os.listdir(src):
+        if name == "lost+found": continue
+        a, b = os.path.join(src, name), os.path.join(dst, name)
+        if os.path.islink(a): os.symlink(os.readlink(a), b); copy_meta(a, b)
+        elif os.path.isdir(a): os.mkdir(b); copy_tree(a, b)
+        else: shutil.copyfile(a, b); copy_meta(a, b)
+    copy_meta(src, dst)
+
+def unpack(mnt):
+    """Unpack X.apk.gz here, so the guest does not have to do it (slowly, into /data) at first boot."""
+    for d, _, files in os.walk(os.path.join(mnt, "app")):
+        for n in files:
+            if not n.endswith(".apk.gz"): continue
+            src, dst = os.path.join(d, n), os.path.join(d, n[:-3])
+            with gzip.open(src, "rb") as f, open(dst, "wb") as g: shutil.copyfileobj(f, g, 1 << 22)
+            copy_meta(src, dst); os.remove(src)
 
 def append_partition(disk, img, name="product_a"):
     with open(disk, "r+b") as f:
