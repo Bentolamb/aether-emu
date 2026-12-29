@@ -3,7 +3,7 @@
 // The interpreter decodes every instruction each time it runs. Here a straight run of common integer
 // instructions is decoded once into Op records and then executed by one switch. Ideas (decode once, side
 // exits, self-loops, one interrupt check per block) follow unkernel's kwemu by Pooya Parsa
-// (https://github.com/unjs/unkernel family, used by wasmdroid); the code is original.
+// (https://github.com/Aditya1404Sal/unkernel, used by wasmdroid); the code is original.
 //
 // Same safety rules as jit.h: a load/store that is not a plain TLB hit on RAM ends the block *before*
 // that instruction, so faults and MMIO always happen in the interpreter; the guest code bytes are
