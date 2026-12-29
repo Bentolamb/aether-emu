@@ -52,7 +52,7 @@ You can use it for anything, it's basically a virtual smartphone.
 
 # Fixes so far
 
-The newest work lives on the [`shell-fix`](https://github.com/Bentolamb/aether-emu/tree/shell-fix) branch.
+The newest work lives on the [`android-boot`](https://github.com/Bentolamb/aether-emu/tree/android-boot) branch.
 
 ### CPU and core
 - Added the virtual timer, so the guest gets timer ticks.
