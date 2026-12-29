@@ -31,21 +31,64 @@ You can use it for anything, it's basically a virtual smartphone.
 |---|---|---|
 | ARM64 CPU emulation | Guest ARM64 instruction execution | ✅ Working |
 | Linux kernel boot | Kernel initialization and boot | ✅ Working |
-| Android init (first stage) | First-stage init execution | ✅ Reached |
-| Android init (second stage) | Second-stage init execution | ✅ Reached |
-| ueventd | Android device-event management | 🟢 Progressing |
-| Loop devices | Loop-device allocation | 🟢 48 allocated |
+| Android init (first stage) | First-stage init execution | ✅ Working |
+| Android init (second stage) | Second-stage init execution | ✅ Working |
+| ueventd | Android device-event management | ✅ Working |
+| Loop devices | Loop-device allocation | ✅ Working |
 | APEX bootstrap | Bootstrap APEX package activation | ✅ Working |
-| Android early initialization | Early init actions and platform setup | 🟢 Progressing |
-| Android userspace | Starting and managing Android processes | 🟢 Progressing |
-| Binder IPC | Binder communication infrastructure | 🟡 Partially working |
-| ServiceManager | Android service registration and discovery | 🟡 Active, but experiencing service loops |
+| Android early initialization | Early init actions and platform setup | ✅ Working |
+| Android userspace | Starting and managing Android processes | ✅ Working |
+| Binder IPC | Binder communication infrastructure | ✅ Working |
+| ServiceManager | Android service registration and discovery | 🟢 Working, some missing hardware services still retry |
+| Product partition | Trimmed Pixel Tablet `product` partition | ✅ Mounted |
+| Graphics and display | virtio GPU, SurfaceFlinger, boot animation | 🟢 Boot animation on screen |
 | Android system services | Stable startup of essential system services | 🟡 In progress |
-| Android framework | Android framework startup | ⬜ Not reached |
-| Graphics and display | Android graphical interface | ⬜ Not reached |
+| Android framework | Android framework startup | 🟡 `system_server` starts, not yet fully up |
 | Input handling | Touchscreen and input integration | ⬜ Not reached |
 | Android applications | Launching Android applications | ⬜ Not reached |
 | Full Android boot | Reaching `sys.boot_completed=1` | ⬜ Not reached |
+
+*Last updated: December 29, 2026.*
+
+# Fixes so far
+
+The newest work lives on the [`shell-fix`](https://github.com/Bentolamb/aether-emu/tree/shell-fix) branch.
+
+### CPU and core
+- Added the virtual timer, so the guest gets timer ticks.
+- Stopped an interrupt storm when serial input arrived before the Linux driver was ready.
+- Fixed the shell hanging at the `#` prompt.
+- Fixed exclusive-monitor state not clearing on exceptions.
+- Implemented missing SIMD/FP instructions and fixed wrong ones.
+- Added up to 2 GB of guest RAM (64-bit WebAssembly memory).
+- Slowed the guest clock so Android's timeouts fit the emulator's speed.
+
+### Speed
+- Much cheaper timer checks (about 4x faster boot).
+- Native WebAssembly exceptions (1.6-1.8x faster in a benchmark).
+- Instruction fetch caching and a shortcut for plain loads and stores.
+- ART settings copied over, so precompiled code is used.
+- Experimental JIT, off by default (about 1.3x on early boot).
+
+### Disk and boot
+- Disk builder with a GPT layout, patched fstab and device tree.
+- Vendor fstab, SELinux labels and permissive mode patches.
+- Skipped waits for security hardware that doesn't exist here.
+- Software KeyMint in place of the Trusty one.
+- Tools to check and pre-decompress APEX packages.
+- Added a trimmed `product` partition with WebView, keyboard, Setup Wizard and Play services.
+
+### Services
+- Stopped crash loops from storage, security, network and GPU services.
+- Disabled hardware services that aren't emulated.
+- Removed the lights HAL that made `system_server` hang until it was killed.
+- Removed the sensors HAL for the same reason *(waiting for a boot to confirm)*.
+
+### Screen
+- Added a virtio 2D GPU and a TurboWarp screen with a Screen/Terminal switch.
+- Added software graphics and the Pixel boot animation.
+- Fixed swapped red and blue colors.
+- Made the screen fill the stage.
 
 # How can I use it?
 
