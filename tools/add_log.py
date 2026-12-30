@@ -12,7 +12,7 @@ gx = {"__file__": os.path.join(here, "install_gfx.py"), "__name__": "gx"}
 exec(open(gx["__file__"], encoding="utf-8").read().split("\ndef main():")[0], gx)
 pv, dfs, run = gx["pv"], gx["dfs"], gx["run"]
 
-RC = b"""service aether_log /system/bin/logcat -b crash,main,system -v brief *:E SurfaceFlinger:I RenderEngine:I libEGL:I vulkan:I drmhwc:I minigbm:I
+RC = b"""service aether_log /system/bin/logcat -b crash,main,system -v brief *:E SurfaceFlinger:I RenderEngine:I libEGL:I vulkan:I drmhwc:I minigbm:I SensorService:V SensorDevice:V AidlSensorHalWrapper:V HidlSensorHalWrapper:V SystemServerTiming:V
     class core
     console
     user logd
@@ -22,6 +22,26 @@ RC = b"""service aether_log /system/bin/logcat -b crash,main,system -v brief *:E
 # "core" only starts at the boot stage, which comes after SurfaceFlinger: start it earlier by hand.
 on late-fs
     start aether_log
+    start aether_stack
+
+# Debugging: print system_server's sensor-related native stacks while it is stuck.
+service aether_stack /system/bin/sh /vendor/etc/aether_stack.sh
+    class core
+    console
+    user root
+    group root
+    seclabel u:r:shell:s0
+    oneshot
+"""
+SH = b"""i=0
+while [ $i -lt 100 ]; do
+    sleep 60
+    i=$((i+1))
+    p=$(pidof system_server)
+    [ -n "$p" ] || continue
+    echo "AETHER stacks of system_server $p"
+    debuggerd -b $p | grep -i -B25 -A8 sensor
+done
 """
 LIKE = "/etc/init/android.hardware.graphics.allocator2-aidl-service.rc"
 
@@ -46,6 +66,11 @@ def main():
     with open(j("rc"), "wb") as o: o.write(RC)
     dfs(img, "cd /etc/init", "rm aether_log.rc", "write %s aether_log.rc" % j("rc"), "sif aether_log.rc mode 0100644",
         "sif aether_log.rc uid 0", "sif aether_log.rc gid 0", "ea_set -f %s aether_log.rc security.selinux" % j("label"), write=True)
+    with open(j("sh"), "wb") as o: o.write(SH)
+    dfs(img, "cd /etc", "rm aether_stack.sh", "write %s aether_stack.sh" % j("sh"), "sif aether_stack.sh mode 0100644",
+        "sif aether_stack.sh uid 0", "sif aether_stack.sh gid 0", "ea_set -f %s aether_stack.sh security.selinux" % j("label"), write=True)
+    dfs(img, "dump /etc/aether_stack.sh " + j("check_sh"))
+    if not os.path.isfile(j("check_sh")) or open(j("check_sh"), "rb").read() != SH: sys.exit("could not write the script; disk.bin was not changed")
     dfs(img, "dump /etc/init/aether_log.rc " + j("check"))
     if not os.path.isfile(j("check")) or open(j("check"), "rb").read() != RC: sys.exit("could not write the file; disk.bin was not changed")
     run("e2fsck", "-fn", img)
