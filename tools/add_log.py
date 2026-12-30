@@ -24,7 +24,7 @@ on late-fs
     start aether_log
     start aether_stack
 
-# Debugging: print system_server's sensor-related native stacks while it is stuck.
+# Debugging: print the sensor-related stacks from system_server's saved traces.
 service aether_stack /system/bin/sh /vendor/etc/aether_stack.sh
     class core
     console
@@ -33,14 +33,21 @@ service aether_stack /system/bin/sh /vendor/etc/aether_stack.sh
     seclabel u:r:shell:s0
     oneshot
 """
-SH = b"""i=0
-while [ $i -lt 100 ]; do
+SH = b"""# Print the sensor-related stacks from the traces the watchdog saves in /data/anr.
+seen=" "
+i=0
+while [ $i -lt 200 ]; do
     sleep 60
     i=$((i+1))
-    p=$(pidof system_server)
-    [ -n "$p" ] || continue
-    echo "AETHER stacks of system_server $p"
-    debuggerd -b $p | grep -i -B25 -A8 sensor
+    for f in /data/anr/*; do
+        [ -s "$f" ] || continue
+        key="$f:$(wc -c < "$f")"
+        case "$seen" in *" $key "*) continue ;; esac
+        seen="$seen$key "
+        echo "AETHER trace $key"
+        grep -i -B30 -A15 "libsensor" "$f" | head -n 400
+        echo "AETHER end of $f"
+    done
 done
 """
 LIKE = "/etc/init/android.hardware.graphics.allocator2-aidl-service.rc"
