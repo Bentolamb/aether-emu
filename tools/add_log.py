@@ -33,7 +33,7 @@ service aether_stack /system/bin/sh /vendor/etc/aether_stack.sh
     seclabel u:r:shell:s0
     oneshot
 """
-SH = b"""# Print the sensor-related stacks from the traces the watchdog saves in /data/anr.
+SH = b"""# Print the threads that matter for the sensor service from the traces the watchdog saves in /data/anr.
 seen=" "
 i=0
 while [ $i -lt 200 ]; do
@@ -45,7 +45,7 @@ while [ $i -lt 200 ]; do
         case "$seen" in *" $key "*) continue ;; esac
         seen="$seen$key "
         echo "AETHER trace $key"
-        grep -i -B30 -A15 "libsensor" "$f" | head -n 400
+        awk 'BEGIN { RS = ""; FS = "\\n" } /system-server-init|libsensorservice|startSensorService|startHidlServices|"main" / { for (n = 1; n <= NF; n++) print "AE| " $n; print "AE|" }' "$f"
         echo "AETHER end of $f"
     done
 done
