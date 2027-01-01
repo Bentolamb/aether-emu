@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
-"""Stop Android from waiting for the Pixel lights HAL (pure Python, works in PowerShell).
+"""Stop Android from waiting for Pixel HALs that have no hardware here (lights, sensors) (pure Python, works in PowerShell).
 
   python drop_lights.py C:\\Users\\bento\\out\\disk.bin
 
-The HAL waits forever for Pixel display hardware that Aether does not have, so system_server blocks on
+The lights HAL waits forever for Pixel display hardware that Aether does not have, so system_server blocks on
 android.hardware.light.ILights and the watchdog kills it. Renaming the declaration in the vendor
-manifest (same length, edited in place) makes Android carry on without lights. Safe to run again.
+manifest (same length, edited in place) makes Android carry on without them. The sensors HAL is the same story:
+it never registers, and system_server's main thread blocks on the sensor service. Safe to run again.
 """
 import struct, sys
 
-OLD = b"<name>android.hardware.light</name>"
-NEW = b"<name>android.hardware.lighX</name>"
+# (declaration in the vendor manifest, same-length replacement)
+HALS = [(b"<name>android.hardware.light</name>", b"<name>android.hardware.lighX</name>"),
+        (b"<name>android.hardware.sensors</name>", b"<name>android.hardware.sensorX</name>")]
 
 def vendor(f):
     f.seek(512); h = f.read(92)
@@ -28,19 +30,25 @@ def main():
     if len(sys.argv) != 2: sys.exit(__doc__)
     with open(sys.argv[1], "r+b") as f:
         base, size = vendor(f)
-        pos, tail, hits, done = 0, b"", set(), set()
+        longest = max(len(o) for o, _ in HALS)
+        pos, tail, hits, done = 0, b"", {}, set()
         while pos < size:
             f.seek(base + pos); chunk = f.read(min(1 << 24, size - pos))
             buf = tail + chunk; start = base + pos - len(tail)
-            for needle, found in ((OLD, hits), (NEW, done)):
-                i = buf.find(needle)
-                while i >= 0:
-                    found.add(start + i); i = buf.find(needle, i + 1)
-            pos += len(chunk); tail = buf[-len(OLD) + 1:]
-        for at in hits:
-            f.seek(at); f.write(NEW)
-    if hits: print("done: removed %d lights declaration(s)" % len(hits))
-    elif done: print("already done; nothing to change")
-    else: print("no lights declaration found; nothing changed. Send me this output")
+            for old, new in HALS:
+                for needle in (old, new):
+                    i = buf.find(needle)
+                    while i >= 0:
+                        if needle == old: hits[start + i] = new
+                        else: done.add(new)
+                        i = buf.find(needle, i + 1)
+            pos += len(chunk); tail = buf[-longest + 1:]
+        for at, new in hits.items():
+            f.seek(at); f.write(new)
+    for old, new in HALS:
+        name = old[6:-7].decode()
+        count = sum(1 for v in hits.values() if v == new)
+        state = "removed %d declaration(s)" % count if count else "already removed" if new in done else "NOT FOUND, send me this output"
+        print("%s: %s" % (name, state))
 
 main()
