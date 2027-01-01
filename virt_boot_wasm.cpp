@@ -101,7 +101,7 @@ struct TlbEntry { uint64_t page, pa_base, gen; uint8_t ap, pxn, uxn, lvl; };
 struct HistItem { uint64_t s, pc; uint32_t w; };
 
 static std::vector<uint8_t> ram;
-static uint64_t regs[31] = {};
+static uint64_t regs[34] = {};  // x0-x30; 31-33 are scratch slots for dec.h
 static U128 vregs[32] = {};
 struct MmuFault { uint64_t va; bool is_exec, is_write; uint32_t fsc; };
 static uint64_t sp_el0 = 0, sp_el1 = 0, spsel = 1;

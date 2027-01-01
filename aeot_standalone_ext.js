@@ -498,6 +498,7 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB2AIzYAF+AGABfgF+YAF/AGAAAGADfn5+AX5gAX4Bf
             "_aeot_uart_pop", "_aeot_uart_push", "_malloc", "_free",
           ];
           if (this.jitWanted && this.core._aeot_jit_set) this.core._aeot_jit_set(1);
+          if (this.decWanted && this.core._aeot_dec_set) this.core._aeot_dec_set(1);
           const absent = required.filter((k) => typeof this.core[k] !== "function");
           if (absent.length) throw new Error("Missing exports: " + absent.join(", "));
           this._uartBufPtr = this.core._malloc(4096);
@@ -632,6 +633,19 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB2AIzYAF+AGABfgF+YAF/AGAAAGADfn5+AX5gAX4Bf
       if (this.core && this.core._aeot_jit_set) this.core._aeot_jit_set(this.jitWanted ? 1 : 0);
     }
 
+    // Experimental decoded-block cache. Off by default; the choice is kept across core reloads.
+    setDec(args) {
+      this.decWanted = String(args.STATE).toLowerCase() === "on";
+      if (this.core && this.core._aeot_dec_set) this.core._aeot_dec_set(this.decWanted ? 1 : 0);
+    }
+
+    decInfo() {
+      const c = this.core;
+      if (!c) return this.decWanted ? "on (core not loaded)" : "off";
+      if (!c._aeot_dec_set) return "this core has no decode cache: rebuild it";
+      return `${c._aeot_dec_on() ? "on" : "off"}, ${c._aeot_dec_share()}% of instructions`;
+    }
+
     jitInfo() {
       const c = this.core;
       if (!c) return this.jitWanted ? "on (core not loaded)" : "off";
@@ -668,6 +682,8 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB2AIzYAF+AGABfgF+YAF/AGAAAGADfn5+AX5gAX4Bf
           { opcode: "pushUart", blockType: Scratch.BlockType.COMMAND, text: "send UART input [TEXT]", arguments: { TEXT: { type: Scratch.ArgumentType.STRING, defaultValue: "\\n" } } },
           { opcode: "sendCmd", blockType: Scratch.BlockType.COMMAND, text: "run shell command [CMD]", arguments: { CMD: { type: Scratch.ArgumentType.STRING, defaultValue: "id" } } },
           { opcode: "totalSteps", blockType: Scratch.BlockType.REPORTER, text: "total steps" },
+          { opcode: "setDec", blockType: Scratch.BlockType.COMMAND, text: "turn decode cache [STATE]", arguments: { STATE: { type: Scratch.ArgumentType.STRING, menu: "onOff" } } },
+          { opcode: "decInfo", blockType: Scratch.BlockType.REPORTER, text: "decode cache info" },
           { opcode: "setJit", blockType: Scratch.BlockType.COMMAND, text: "turn experimental JIT [STATE]", arguments: { STATE: { type: Scratch.ArgumentType.STRING, menu: "onOff" } } },
           { opcode: "jitInfo", blockType: Scratch.BlockType.REPORTER, text: "JIT info" },
         ],

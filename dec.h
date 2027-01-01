@@ -3,7 +3,7 @@
 // The interpreter decodes every instruction each time it runs. Here a straight run of common integer
 // instructions is decoded once into Op records and then executed by one switch. Ideas (decode once, side
 // exits, self-loops, one interrupt check per block) follow unkernel's kwemu by Pooya Parsa
-// (https://github.com/Aditya1404Sal/unkernel, used by wasmdroid); the code is original.
+// (https://github.com/pithings/unkernel, used by wasmdroid); the code is original.
 //
 // Same safety rules as jit.h: a load/store that is not a plain TLB hit on RAM ends the block *before*
 // that instruction, so faults and MMIO always happen in the interpreter; the guest code bytes are
@@ -15,8 +15,11 @@ static bool on = false;
 static uint64_t insns = 0;
 
 enum Kind : uint8_t { NOP, ADDI, ADDSI, LOGI, MOVI, MOVK, PCREL, PAGE, BFM, EXTR, LOGR, ADDR, ADDSR, ADDX, CSEL,
-                      CCMP, MADD, SHV, B, BCOND, CBZ, TBZ, BR, LDR, STR, LDP, STP };
-enum : uint8_t { ZR = 31, SP = 32 };
+                      CCMP, MADD, SHV, B, BCOND, CBZ, TBZ, BR, LDR, STR, LDP, STP,
+                      MOVR, LDRX, STRX, LDRW, STRW, END };
+enum : uint8_t { ZR = 31, SP = 32 };          // register numbers while decoding
+// Slots in regs[] while a block runs, so a register access is a plain array access.
+enum : uint8_t { SLOT_SP = 31, SLOT_ZERO = 32, SLOT_SINK = 33 };
 struct Op {
     Kind k; uint8_t rd, rn, rm;
     uint8_t sf, a, b, c;       // meaning depends on k
@@ -29,6 +32,31 @@ static std::vector<uint32_t> words;
 static uint32_t used = 0;
 
 static void flush() { for (auto& b : blocks) b = Block{M64, 0, 0}; used = 0; }
+
+static inline uint8_t src(uint8_t n) { return n == ZR ? SLOT_ZERO : n == SP ? SLOT_SP : n; }
+static inline uint8_t dst(uint8_t n) { return n == ZR ? SLOT_SINK : n == SP ? SLOT_SP : n; }
+
+// Turn register numbers into slots and pick the specialised forms of common instructions.
+static void finish(Op& o) {
+    switch (o.k) {
+        case MOVK: case BFM:                      // these also read rd
+            if (o.rd == ZR) { o.k = NOP; return; }
+            o.rn = src(o.rn); break;
+        case CBZ: case TBZ: o.rd = src(o.rd); break;
+        case STR: o.rd = src(o.rd); o.rn = src(o.rn); o.rm = src(o.rm); break;
+        case STP: o.rd = src(o.rd); o.a = src(o.a); o.rn = src(o.rn); break;
+        case LDP: o.rd = dst(o.rd); o.a = dst(o.a); o.rn = src(o.rn); break;
+        case MADD: o.rd = dst(o.rd); o.rn = src(o.rn); o.rm = src(o.rm); o.a = src(o.a); break;
+        case CCMP: o.rn = src(o.rn); if (!o.c) o.rm = src(o.rm); break;      // o.c: rm is an immediate
+        case B: case BCOND: case NOP: break;
+        default: o.rd = dst(o.rd); o.rn = src(o.rn); o.rm = src(o.rm); break;
+    }
+    if (o.k == LOGR && o.a == 1 && o.rn == SLOT_ZERO && !o.c && !o.imm) o.k = MOVR;
+    if ((o.k == LDR || o.k == STR) && o.b == 0) {
+        if (o.a == 3) o.k = o.k == LDR ? LDRX : STRX;
+        else if (o.a == 2 && (o.k == STR || o.c == 1)) o.k = o.k == LDR ? LDRW : STRW;
+    }
+}
 
 // Returns false when the instruction is left to the interpreter.
 static bool decode(uint32_t w, Op& o) {
@@ -222,131 +250,134 @@ static inline void store(uint8_t* p, uint64_t v, uint32_t nb) {
 
 // Execute one decoded block starting at pc. Returns the number of instructions completed.
 static uint32_t exec(const Op* first, uint32_t n) {
+    // SP lives in slot 31 while the block runs; every way out writes it back.
+    uint64_t& sp = spr();
+    regs[SLOT_SP] = sp; regs[SLOT_ZERO] = 0;
     const uint64_t start = pc;
-    uint32_t done = 0, i = 0;
-#define LEAVE(target, count) do { pc = (target); return done + (count); } while (0)
-#define JUMP(target) do { const uint64_t t_ = (target); done += i + 1; if (t_ == start && done < LOOP_LIMIT) goto again; pc = t_; return done; } while (0)
+    uint32_t done = 0;
+    const Op* p_;
+#define I static_cast<uint32_t>(p_ - first)
+#define R(x) regs[x]
+#define W(x, v) (regs[x] = sf ? static_cast<uint64_t>(v) : static_cast<uint64_t>(v) & M32)
+#define LEAVE(target, count) do { pc = (target); sp = regs[SLOT_SP]; return done + (count); } while (0)
+#define JUMP(target) do { const uint64_t t_ = (target); done += I + 1; if (t_ == start && done < LOOP_LIMIT) goto again; pc = t_; sp = regs[SLOT_SP]; return done; } while (0)
+// One case for the 32-bit form and one for the 64-bit form, so neither tests the width at run time.
+#define BOTH(K) case (K) * 2: case (K) * 2 + 1
+#define WIDE(K, ...) case (K) * 2: { constexpr bool sf = false; __VA_ARGS__ } break; case (K) * 2 + 1: { constexpr bool sf = true; __VA_ARGS__ } break;
 again:
-    for (i = 0; i < n; ++i) {
-        const Op& o = first[i];
-        const bool sf = o.sf;
-        switch (o.k) {
-            case NOP: break;
-            case ADDI: wr(o.rd, addsub(rr(o.rn), o.imm, o.a, false, sf), sf); break;
-            case ADDSI: wr(o.rd, addsub(rr(o.rn), o.imm, o.a, true, sf), sf); break;
-            case LOGI: {
-                const uint64_t x = rr(o.rn), r = o.a == 1 ? x | o.imm : o.a == 2 ? x ^ o.imm : x & o.imm;
-                if (o.a == 3) nz(r, sf);
-                wr(o.rd, r, sf); break;
+    for (p_ = first;; ++p_) {
+        const Op& o = *p_;
+        switch (o.k * 2 + o.sf) {
+            BOTH(NOP): break;
+            WIDE(ADDI, W(o.rd, addsub(R(o.rn), o.imm, o.a, false, sf));)
+            WIDE(ADDSI, W(o.rd, addsub(R(o.rn), o.imm, o.a, true, sf));)
+            WIDE(LOGI, const uint64_t x = R(o.rn), r = o.a == 1 ? x | o.imm : o.a == 2 ? x ^ o.imm : x & o.imm;
+                       if (o.a == 3) nz(r, sf); W(o.rd, r);)
+            WIDE(MOVI, W(o.rd, o.imm);)
+            WIDE(MOVK, W(o.rd, (R(o.rd) & o.imm2) | o.imm);)
+            BOTH(PCREL): R(o.rd) = start + 4ULL * I + o.imm; break;
+            BOTH(PAGE): R(o.rd) = ((start + 4ULL * I) & ~0xFFFULL) + o.imm; break;
+            WIDE(BFM, const uint64_t x = sf ? R(o.rn) : R(o.rn) & M32, d = o.a == 1 ? R(o.rd) : 0;
+                      const uint32_t r = o.b;
+                      const uint64_t rot = !r ? x : sf ? (x >> r) | (x << (64 - r)) : ((x >> r) | (x << (32 - r))) & M32;
+                      const uint64_t bot = (d & ~o.imm) | (rot & o.imm);
+                      const uint64_t top = o.a == 0 ? (0 - ((x >> o.c) & 1)) : d;
+                      W(o.rd, (top & ~o.imm2) | (bot & o.imm2));)
+            WIDE(EXTR, const uint64_t lo = sf ? R(o.rm) : R(o.rm) & M32;
+                       W(o.rd, o.a ? (lo >> o.a) | (R(o.rn) << ((sf ? 64 : 32) - o.a)) : lo);)
+            WIDE(LOGR, const uint64_t x = R(o.rn), y = shifted(R(o.rm), o.b, o.c, sf) ^ o.imm;
+                       const uint64_t r = o.a == 1 ? x | y : o.a == 2 ? x ^ y : x & y;
+                       if (o.a == 3) nz(r, sf); W(o.rd, r);)
+            WIDE(MOVR, W(o.rd, R(o.rm));)
+            WIDE(ADDR, W(o.rd, addsub(R(o.rn), shifted(R(o.rm), o.b, o.c, sf), o.a, false, sf));)
+            WIDE(ADDSR, W(o.rd, addsub(R(o.rn), shifted(R(o.rm), o.b, o.c, sf), o.a, true, sf));)
+            WIDE(ADDX, W(o.rd, addsub(R(o.rn), extended(R(o.rm), o.b, o.c), o.a, o.imm, sf));)
+            WIDE(CSEL, uint64_t v;
+                       if (cond(o.a)) v = R(o.rn);
+                       else { v = R(o.rm); if (o.b) v = ~v; if (o.c) v += 1; }
+                       W(o.rd, v);)
+            WIDE(CCMP, if (cond(o.a)) addsub(R(o.rn), o.c ? o.rm : R(o.rm), o.b, true, sf);
+                       else { fn = (o.imm >> 3) & 1; fz = (o.imm >> 2) & 1; fc = (o.imm >> 1) & 1; fv = o.imm & 1; })
+            WIDE(MADD, uint64_t x = R(o.rn), y = R(o.rm);
+                       if (o.c == 1) { x = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(x))); y = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(y))); }
+                       else if (o.c == 5) { x &= M32; y &= M32; }
+                       W(o.rd, o.b ? R(o.a) - x * y : R(o.a) + x * y);)
+            WIDE(SHV, const uint32_t amt = R(o.rm) & (sf ? 63 : 31);
+                      W(o.rd, shifted(R(o.rn), o.a, amt, sf));)
+            BOTH(B):
+                if (o.a) regs[30] = start + 4ULL * I + 4;
+                JUMP(start + 4ULL * I + o.imm);
+            BOTH(BCOND): if (cond(o.a)) JUMP(start + 4ULL * I + o.imm); break;
+            WIDE(CBZ, const uint64_t v = sf ? R(o.rd) : R(o.rd) & M32;
+                      if ((v != 0) == (o.a != 0)) JUMP(start + 4ULL * I + o.imm);)
+            BOTH(TBZ): if (((R(o.rd) >> o.b) & 1) == o.a) JUMP(start + 4ULL * I + o.imm); break;
+            BOTH(BR): {
+                const uint64_t t = R(o.rn);
+                if (o.a) regs[30] = start + 4ULL * I + 4;
+                LEAVE(t, I + 1);
             }
-            case MOVI: wr(o.rd, o.imm, sf); break;
-            case MOVK: wr(o.rd, (rr(o.rd) & o.imm2) | o.imm, sf); break;
-            case PCREL: wr(o.rd, start + 4ULL * i + o.imm, true); break;
-            case PAGE: wr(o.rd, ((start + 4ULL * i) & ~0xFFFULL) + o.imm, true); break;
-            case BFM: {
-                const uint64_t x = sf ? rr(o.rn) : rr(o.rn) & M32, d = o.a == 1 ? rr(o.rd) : 0;
-                const uint32_t r = o.b;
-                const uint64_t rot = !r ? x : sf ? (x >> r) | (x << (64 - r)) : ((x >> r) | (x << (32 - r))) & M32;
-                const uint64_t bot = (d & ~o.imm) | (rot & o.imm);
-                const uint64_t top = o.a == 0 ? (0 - ((x >> o.c) & 1)) : d;
-                wr(o.rd, (top & ~o.imm2) | (bot & o.imm2), sf); break;
-            }
-            case EXTR: {
-                const uint64_t lo = sf ? rr(o.rm) : rr(o.rm) & M32;
-                wr(o.rd, o.a ? (lo >> o.a) | (rr(o.rn) << ((sf ? 64 : 32) - o.a)) : lo, sf); break;
-            }
-            case LOGR: {
-                const uint64_t x = rr(o.rn), y = shifted(rr(o.rm), o.b, o.c, sf) ^ o.imm;
-                const uint64_t r = o.a == 1 ? x | y : o.a == 2 ? x ^ y : x & y;
-                if (o.a == 3) nz(r, sf);
-                wr(o.rd, r, sf); break;
-            }
-            case ADDR: wr(o.rd, addsub(rr(o.rn), shifted(rr(o.rm), o.b, o.c, sf), o.a, false, sf), sf); break;
-            case ADDSR: wr(o.rd, addsub(rr(o.rn), shifted(rr(o.rm), o.b, o.c, sf), o.a, true, sf), sf); break;
-            case ADDX: wr(o.rd, addsub(rr(o.rn), extended(rr(o.rm), o.b, o.c), o.a, o.imm, sf), sf); break;
-            case CSEL: {
-                uint64_t v;
-                if (cond(o.a)) v = rr(o.rn);
-                else { v = rr(o.rm); if (o.b) v = ~v; if (o.c) v += 1; }
-                wr(o.rd, v, sf); break;
-            }
-            case CCMP:
-                if (cond(o.a)) addsub(rr(o.rn), o.c ? o.rm : rr(o.rm), o.b, true, sf);
-                else { fn = (o.imm >> 3) & 1; fz = (o.imm >> 2) & 1; fc = (o.imm >> 1) & 1; fv = o.imm & 1; }
-                break;
-            case MADD: {
-                uint64_t x = rr(o.rn), y = rr(o.rm);
-                if (o.c == 1) { x = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(x))); y = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(y))); }
-                else if (o.c == 5) { x &= M32; y &= M32; }
-                wr(o.rd, o.b ? rr(o.a) - x * y : rr(o.a) + x * y, sf); break;
-            }
-            case SHV: {
-                const uint32_t amt = rr(o.rm) & (sf ? 63 : 31);
-                wr(o.rd, shifted(rr(o.rn), o.a, amt, sf), sf); break;
-            }
-            case B:
-                if (o.a) regs[30] = start + 4ULL * i + 4;
-                JUMP(start + 4ULL * i + o.imm);
-            case BCOND: if (cond(o.a)) JUMP(start + 4ULL * i + o.imm); break;
-            case CBZ: {
-                const uint64_t v = sf ? rr(o.rd) : rr(o.rd) & M32;
-                if ((v != 0) == (o.a != 0)) JUMP(start + 4ULL * i + o.imm);
-                break;
-            }
-            case TBZ: if (((rr(o.rd) >> o.b) & 1) == o.a) JUMP(start + 4ULL * i + o.imm); break;
-            case BR: {
-                const uint64_t t = rr(o.rn);
-                if (o.a) regs[30] = start + 4ULL * i + 4;
-                LEAVE(t, i + 1);
-            }
-            case LDR: case STR: {
-                const uint64_t base = rr(o.rn);
+            BOTH(LDRX): { const uint8_t* m = host(R(o.rn) + o.imm, 8, false); if (!m) LEAVE(start + 4ULL * I, I); R(o.rd) = rd_<uint64_t>(m); break; }
+            BOTH(LDRW): { const uint8_t* m = host(R(o.rn) + o.imm, 4, false); if (!m) LEAVE(start + 4ULL * I, I); R(o.rd) = rd_<uint32_t>(m); break; }
+            BOTH(STRX): { uint8_t* m = host(R(o.rn) + o.imm, 8, true); if (!m) LEAVE(start + 4ULL * I, I); store(m, R(o.rd), 8); break; }
+            BOTH(STRW): { uint8_t* m = host(R(o.rn) + o.imm, 4, true); if (!m) LEAVE(start + 4ULL * I, I); store(m, R(o.rd), 4); break; }
+            BOTH(LDR): BOTH(STR): {
+                const uint64_t base = R(o.rn);
                 uint64_t va = base;
-                if (o.b == 4) va += extended(rr(o.rm), static_cast<uint32_t>(o.imm), static_cast<uint32_t>(o.imm2));
+                if (o.b == 4) va += extended(R(o.rm), static_cast<uint32_t>(o.imm), static_cast<uint32_t>(o.imm2));
                 else if (o.b != 1) va += o.imm;
-                uint8_t* p = host(va, 1u << o.a, o.k == STR);
-                if (!p) LEAVE(start + 4ULL * i, i);
-                if (o.k == STR) store(p, rr(o.rd), 1u << o.a);
-                else wr(o.rd, load(p, o.a, o.c), o.c != 3);
-                if (o.b == 1 || o.b == 3) wr(o.rn, o.b == 1 ? va + o.imm : va, true);
+                uint8_t* m = host(va, 1u << o.a, o.k == STR);
+                if (!m) LEAVE(start + 4ULL * I, I);
+                if (o.k == STR) store(m, R(o.rd), 1u << o.a);
+                else R(o.rd) = o.c != 3 ? load(m, o.a, o.c) : load(m, o.a, o.c) & M32;
+                if (o.b == 1 || o.b == 3) R(o.rn) = o.b == 1 ? va + o.imm : va;
                 break;
             }
-            case LDP: case STP: {
-                uint64_t va = rr(o.rn);
+            BOTH(LDP): BOTH(STP): {
+                uint64_t va = R(o.rn);
                 if (o.c != 1) va += o.imm;
-                uint8_t* p = host(va, o.b * 2u, o.k == STP);
-                if (!p) LEAVE(start + 4ULL * i, i);
-                if (o.k == STP) { store(p, rr(o.rd), o.b); store(p + o.b, rr(o.a), o.b); }
+                uint8_t* m = host(va, o.b * 2u, o.k == STP);
+                if (!m) LEAVE(start + 4ULL * I, I);
+                if (o.k == STP) { store(m, R(o.rd), o.b); store(m + o.b, R(o.a), o.b); }
                 else {
-                    const uint32_t lg = o.b == 8 ? 3 : 2, how = sf ? 2 : 1;     // sf marks LDPSW
-                    const uint64_t x = load(p, lg, how), y = load(p + o.b, lg, how);
-                    wr(o.rd, x, true); wr(o.a, y, true);
+                    const uint32_t lg = o.b == 8 ? 3 : 2, how = o.sf ? 2 : 1;     // sf marks LDPSW
+                    const uint64_t x = load(m, lg, how), y = load(m + o.b, lg, how);
+                    R(o.rd) = x; R(o.a) = y;
                 }
-                if (o.c & 1) wr(o.rn, o.c == 1 ? va + o.imm : va, true);
+                if (o.c & 1) R(o.rn) = o.c == 1 ? va + o.imm : va;
                 break;
             }
+            BOTH(END): goto out;
         }
     }
+out:
     pc = start + 4ULL * n;
+    sp = regs[SLOT_SP];
     return done + n;
 #undef LEAVE
 #undef JUMP
+#undef BOTH
+#undef WIDE
+#undef I
+#undef R
+#undef W
 }
 
 // Decode up to MAX_N instructions at `code` (not past its page) into the cache slot.
 static void build(Block& blk, uint64_t key, const uint8_t* code, uint32_t room) {
-    if (used + MAX_N > OPS) flush();
+    if (used + MAX_N + 1 > OPS) flush();
     uint32_t n = 0;
     while (n < room && n < MAX_N) {
         uint32_t w; std::memcpy(&w, code + 4 * n, 4);
         words[used + n] = w;
         if (!decode(w, ops[used + n])) break;
+        const Kind k = ops[used + n].k;
+        finish(ops[used + n]);
         ++n;
-        const Kind k = ops[used + n - 1].k;
         if (k == B || k == BR) break;
     }
+    ops[used + n] = Op{END, 0, 0, 0, 0, 0, 0, 0, 0, 0};
     blk = Block{key, used, n};
-    used += n ? n : 1;                        // n == 0 still keeps the word, to notice if the code changes
+    used += n + 1;                            // n == 0 still keeps the word, to notice if the code changes
 }
 
 // Run cached code at the current PC. Returns instructions executed; 0 means "interpret one".
@@ -364,10 +395,15 @@ static inline uint32_t run() {
     bool fresh = blk.key == key;
     if (fresh) {
         const uint32_t* have = &words[blk.first];
-        for (uint32_t j = 0, m = blk.n ? blk.n : 1; j < m; ++j) {
-            uint32_t w; std::memcpy(&w, code + 4 * j, 4);
-            if (w != have[j]) { fresh = false; break; }
+        const uint32_t m = blk.n ? blk.n : 1;
+        uint64_t diff = 0;
+        uint32_t j = 0;
+        for (; j + 2 <= m; j += 2) {
+            uint64_t a, b; std::memcpy(&a, code + 4 * j, 8); std::memcpy(&b, have + j, 8);
+            diff |= a ^ b;
         }
+        if (j < m) { uint32_t w; std::memcpy(&w, code + 4 * j, 4); diff |= w ^ have[j]; }
+        fresh = !diff;
     }
     if (!fresh) build(blk, key, code, (0x1000 - (pc & 0xFFF)) / 4);
     if (!blk.n) return 0;
