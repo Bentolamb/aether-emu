@@ -93,11 +93,226 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB2AIzYAF+AGABfgF+YAF/AGAAAGADfn5+AX5gAX4Bf
     return null;
   }
 
+  // ---- Emulator worker -------------------------------------------------------
+  // The core runs on its own thread. This function is turned into the worker's source text,
+  // after the core's JS, so it must not use anything from the surrounding file.
+  function aetherWorkerMain() {
+    let core = null, uartPtr = 0, running = false, jitWanted = false, decWanted = false;
+    let lastStepBlock = 0, budget = 100000, lastState = 0, lastFrame = 0, fbSerial = 0;
+    const errLog = [];
+    const loop = new MessageChannel();
+    const post = (m, transfer) => self.postMessage(m, transfer || []);
+    const errText = (e) => (e && e.message ? e.message : String(e))
+      + (errLog.length ? " [" + errLog[errLog.length - 1] + "]" : "");
+
+    async function loadCore(wasm) {
+      // Missing env imports become no-ops, as the main-thread loader did.
+      const fallback = new Proxy({}, { get: () => () => 0 });
+      return new Promise((resolve, reject) => {
+        const maybe = createAEoTCore({
+          noInitialRun: true,
+          instantiateWasm: (imports, receive) => {
+            const env = imports.env;
+            if (env) imports.env = new Proxy(env, { get: (t, p) => (p in t ? t[p] : fallback[p]) });
+            WebAssembly.instantiate(wasm, imports).then((r) => receive(r.instance, r.module)).catch(reject);
+            return {};
+          },
+          print: (msg) => console.log("[AEoT]", msg),
+          printErr: (msg) => { errLog.push(String(msg)); if (errLog.length > 10) errLog.shift(); post({ type: "log", text: String(msg) }); },
+          onAbort: (what) => reject(new Error("ABORT: " + (what || errLog.join(" | ") || "unknown"))),
+        });
+        if (maybe && typeof maybe.then === "function") maybe.then(resolve, reject);
+      });
+    }
+
+    // [[base, size], ...] from every memory@ node's "reg" (address-cells = size-cells = 2).
+    async function dtbMemory(file) {
+      const v = new DataView(await file.arrayBuffer());
+      if (v.getUint32(0) !== 0xd00dfeed) return [];
+      const str = (o) => { let s = ""; while (v.getUint8(o)) s += String.fromCharCode(v.getUint8(o++)); return s; };
+      const strings = v.getUint32(12), out = [];
+      let p = v.getUint32(8), node = "";
+      while (p + 4 <= v.byteLength) {
+        const tok = v.getUint32(p); p += 4;
+        if (tok === 1) { node = str(p); p += (node.length + 4) & ~3; }
+        else if (tok === 3) {
+          const len = v.getUint32(p), name = str(strings + v.getUint32(p + 4)); p += 8;
+          if (node.startsWith("memory") && name === "reg")
+            for (let o = p; o + 16 <= p + len; o += 16)
+              out.push([Number(v.getBigUint64(o)), Number(v.getBigUint64(o + 8))]);
+          p += (len + 3) & ~3;
+        } else if (tok === 9) break;
+      }
+      return out;
+    }
+
+    async function writeFileAt(kind, file, base, label, onProgress) {
+      const total = Number(file.size || 0);
+      if (!total) throw new Error("Empty boot blob: " + label);
+      const CHUNK = 4 * 1024 * 1024;
+      const ptr = core._malloc(Math.min(total, CHUNK));
+      if (!ptr) throw new Error("_malloc failed for " + label);
+      try {
+        for (let off = 0; off < total; off += CHUNK) {
+          const end = Math.min(off + CHUNK, total), len = end - off;
+          const chunk = new Uint8Array(await file.slice(off, end).arrayBuffer());
+          if (chunk.length !== len) throw new Error("Short read for " + label + " at 0x" + off.toString(16));
+          core.HEAPU8.set(chunk, Number(ptr));
+          const rc = Number(core._aeot_load_blob(kind, BigInt(ptr), len, BigInt(base + off)));
+          if (rc !== 0) throw new Error("aeot_load_blob rc=" + rc + " (kind=" + kind + " @ 0x" + (base + off).toString(16) + ")");
+          if (onProgress) onProgress(end, total);
+        }
+      } finally {
+        core._free(ptr);
+      }
+    }
+
+    async function boot(m) {
+      const status = (text) => post({ type: "status", text });
+      const f = m.files;
+      status("1/6 Loading embedded Wasm core...");
+      core = await loadCore(m.wasm);
+      const need = ["_aeot_init", "_aeot_set_ram_size", "_aeot_load_blob", "_aeot_step", "_aeot_uart_pop", "_aeot_uart_push", "_malloc", "_free"];
+      const absent = need.filter((k) => typeof core[k] !== "function");
+      if (absent.length) throw new Error("Missing exports: " + absent.join(", "));
+      uartPtr = core._malloc(4096);
+      if (!uartPtr) throw new Error("_malloc(4096) failed for UART buffer");
+      if (jitWanted && core._aeot_jit_set) core._aeot_jit_set(1);
+      if (decWanted && core._aeot_dec_set) core._aeot_dec_set(1);
+
+      status("2/6 Initializing CPU & RAM...");
+      core._aeot_init(BigInt(0));
+      let maxEnd = 0x40000000 + 0x10000000;
+      const bump = (base, size) => { if (size > 0) maxEnd = Math.max(maxEnd, base + size); };
+      bump(0x40000000, f.image.size);
+      bump(0x48000000, f.dtb.size);
+      if (f.initrd) bump(0x49000000, f.initrd.size);
+      if (f.disk) bump(0x60000000, f.disk.size);
+      // RAM the DTB declares above the disk (tools/add_ram.py) must be allocated too.
+      for (const [base, size] of await dtbMemory(f.dtb)) bump(base, size);
+      const ramBytes = Math.max(0x10000000, Math.ceil((maxEnd - 0x40000000) / 0x1000) * 0x1000);
+      const ramRc = Number(core._aeot_set_ram_size(BigInt(ramBytes)));
+      if (ramRc !== 0) throw new Error("aeot_set_ram_size(" + ramBytes + ") rc=" + ramRc);
+
+      status("3/6 Loading Image @ 0x40000000...");
+      await writeFileAt(0, f.image, 0x40000000, "Image");
+      status("4/6 Loading DTB @ 0x48000000...");
+      await writeFileAt(1, f.dtb, 0x48000000, "DTB");
+      if (f.initrd) {
+        status("5/6 Loading initrd @ 0x49000000...");
+        await writeFileAt(2, f.initrd, 0x49000000, "initrd");
+      }
+      if (f.disk) {
+        status("6/6 Loading disk.bin @ 0x60000000... 0%");
+        await writeFileAt(3, f.disk, 0x60000000, "disk.bin", (done, total) =>
+          status("6/6 Loading disk.bin @ 0x60000000... " + Math.floor((done * 100) / total) + "%"));
+      }
+    }
+
+    function drainUart() {
+      for (let round = 0; round < 32; round++) {
+        const n = Math.min(Number(core._aeot_uart_pop(BigInt(uartPtr), 4096)) >>> 0, 4096);
+        if (!n) break;
+        const bytes = core.HEAPU8.slice(Number(uartPtr), Number(uartPtr) + n);
+        post({ type: "uart", bytes }, [bytes.buffer]);
+        if (n < 4096) break;
+      }
+    }
+
+    function drainScreen() {
+      if (typeof core._aeot_fb_serial !== "function") return;
+      const serial = core._aeot_fb_serial() >>> 0;
+      if (!serial || serial === fbSerial) return;
+      const width = core._aeot_fb_width() >>> 0, height = core._aeot_fb_height() >>> 0;
+      const size = width * height * 4;
+      const ptr = Number(core._malloc(size));
+      if (!ptr) return;
+      try {
+        if ((core._aeot_fb_copy(BigInt(ptr), size) >>> 0) === size) {
+          const rgba = core.HEAPU8.slice(ptr, ptr + size);
+          post({ type: "frame", rgba, width, height }, [rgba.buffer]);
+          fbSerial = serial;
+        }
+      } finally {
+        core._free(ptr);
+      }
+    }
+
+    function sendState(halted) {
+      const steps = (core._aeot_steps_hi() >>> 0) * 4294967296 + (core._aeot_steps_lo() >>> 0);
+      let reason = "", pc = "";
+      if (typeof core._aeot_pc_lo === "function") {
+        const lo = (core._aeot_pc_lo() >>> 0).toString(16).padStart(8, "0");
+        const hi = (core._aeot_pc_hi() >>> 0).toString(16);
+        pc = hi === "0" ? "0x" + lo : "0x" + hi + lo;
+      }
+      if (halted && core._aeot_last_error && core.UTF8ToString) {
+        const p = Number(core._aeot_last_error());
+        if (p) reason = String(core.UTF8ToString(p) || "");
+      }
+      const jit = !core._aeot_jit_set ? "this core has no JIT: rebuild it"
+        : `${core._aeot_jit_on() ? "on" : "off"}, ${core._aeot_jit_blocks()} blocks, ${core._aeot_jit_share()}% of instructions`;
+      const dec = !core._aeot_dec_set ? "this core has no decode cache: rebuild it"
+        : `${core._aeot_dec_on() ? "on" : "off"}, ${core._aeot_dec_share()}% of instructions`;
+      post({ type: "state", dec, steps, halted, reason: halted ? reason || "halted" : "", pc, jit });
+    }
+
+    // One slice of about 10 ms, then back to the event loop so messages are handled.
+    function slice() {
+      if (!running) return;
+      // Stop when the project stops calling "step" (stop sign, or the script ended).
+      if (performance.now() - lastStepBlock > 1500) { running = false; drainUart(); drainScreen(); sendState(false); return; }
+      try {
+        const t0 = performance.now();
+        const code = Number(core._aeot_step(budget));
+        const now = performance.now();
+        budget = Math.max(1000, Math.min(2000000, Math.round(budget * 10 / Math.max(1, now - t0))));
+        const halted = code === 2 || (typeof core._aeot_halted === "function" && core._aeot_halted() === 1);
+        drainUart();
+        if (halted || now - lastFrame > 66) { lastFrame = now; drainScreen(); }
+        if (halted || now - lastState > 100) { lastState = now; sendState(halted); }
+        if (halted) { running = false; return; }
+        loop.port2.postMessage(0);
+      } catch (e) {
+        running = false;
+        post({ type: "crash", text: errText(e) });
+      }
+    }
+    loop.port1.onmessage = slice;
+
+    self.onmessage = async (ev) => {
+      const m = ev.data;
+      if (m.type === "boot") {
+        jitWanted = !!m.jit;
+        decWanted = !!m.dec;
+        try { await boot(m); post({ type: "booted" }); }
+        catch (e) { core = null; post({ type: "bootError", text: errText(e) }); }
+        return;
+      }
+      if (m.type === "jit") jitWanted = m.on;
+      if (m.type === "dec") decWanted = m.on;
+      if (!core || !uartPtr) return;
+      if (m.type === "jit" && core._aeot_jit_set) { core._aeot_jit_set(m.on ? 1 : 0); sendState(false); }
+      else if (m.type === "dec" && core._aeot_dec_set) { core._aeot_dec_set(m.on ? 1 : 0); sendState(false); }
+      else if (m.type === "step") {
+        lastStepBlock = performance.now();
+        if (!running) { running = true; loop.port2.postMessage(0); }
+      } else if (m.type === "input") {
+        const ptr = core._malloc(m.bytes.length);
+        if (!ptr) return;
+        try { core.HEAPU8.set(m.bytes, Number(ptr)); core._aeot_uart_push(BigInt(ptr), m.bytes.length); }
+        finally { core._free(ptr); }
+      }
+    };
+  }
+
   class AEoTStandaloneExt {
     constructor() {
-      this.core = null;
+      this.worker = null;
       this.ready = false;
-      this._uartBufPtr = 0;
+      this._bootDone = null;
+      this.steps = 0;
+      this._jitText = "";
       this.splashScreen = true;
       this.status = "Idle — click Green Flag";
       this.lastError = "";
@@ -111,6 +326,7 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB2AIzYAF+AGABfgF+YAF/AGAAAGADfn5+AX5gAX4Bf
       this.stalledTicks = 0;
       this.picked = { image: null, dtb: null, initrd: null, disk: null };
       this._installKeyboard();
+      if (Scratch.vm && Scratch.vm.runtime.on) Scratch.vm.runtime.on("PROJECT_STOP_ALL", () => this._bootAbort());
     }
 
     _installKeyboard() {
@@ -132,7 +348,7 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB2AIzYAF+AGABfgF+YAF/AGAAAGADfn5+AX5gAX4Bf
     }
 
     _handleKeyDown(e) {
-      if (!this.ready || !this.core || this.splashScreen) return;
+      if (!this.ready || !this.worker || this.splashScreen) return;
       if (!e || e.ctrlKey || e.altKey || e.metaKey) return;
       if (this._isEditableTarget(e.target)) return;
       if (typeof document !== "undefined" && this._isEditableTarget(document.activeElement)) return;
@@ -244,176 +460,90 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB2AIzYAF+AGABfgF+YAF/AGAAAGADfn5+AX5gAX4Bf
     }
 
     // Hand a new picture from the virtual graphics card to the Aether screen extension.
-    _drainScreen() {
-      const core = this.core;
-      const screen = Scratch.vm && Scratch.vm.runtime.aetherScreen;
-      if (!screen || typeof core._aeot_fb_serial !== "function") return;
-      const serial = core._aeot_fb_serial() >>> 0;
-      if (!serial || serial === this._fbSerial) return;
-      const width = core._aeot_fb_width() >>> 0, height = core._aeot_fb_height() >>> 0;
-      const size = width * height * 4;
-      const ptr = Number(core._malloc(size));
-      if (!ptr) return;
-      try {
-        if ((core._aeot_fb_copy(BigInt(ptr), size) >>> 0) === size) {
-          screen.frame(core.HEAPU8.subarray(ptr, ptr + size), width, height);
-          this._fbSerial = serial;
-        }
-      } finally {
-        core._free(ptr);
-      }
+    _startWorker() {
+      this._killWorker();
+      const src = EMBEDDED_CORE_JS + "\n;\n(" + aetherWorkerMain.toString() + ")();\n";
+      const url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
+      this.worker = new Worker(url);
+      URL.revokeObjectURL(url);
+      this.worker.onmessage = (ev) => this._onWorker(ev.data);
+      this.worker.onerror = (ev) => this._fail("worker: " + (ev.message || "failed to start"));
     }
 
-    _drainUart() {
-      if (!this.ready || !this.core || !this._uartBufPtr) return;
-      const cap = 4096;
-      const outputBuffer = findScratchList("Terminal.outputBuffer");
-      for (let round = 0; round < 32; round++) {
-        // Exact C signature: uint32_t aeot_uart_pop(uint8_t* out, uint32_t max_len)
-        const n = Number(this.core._aeot_uart_pop(BigInt(this._uartBufPtr), cap)) >>> 0;
-        if (!n) break;
-        const heap = this.core.HEAPU8;
-        const count = Math.min(n, cap);
-        for (let i = 0; i < count; i++) {
-          const b = heap[this._uartBufPtr + i] & 0xff;
+    // Terminating the worker also frees the guest's memory.
+    _killWorker() {
+      if (this.worker) this.worker.terminate();
+      this.worker = null;
+      this.ready = false;
+      this.steps = 0;
+      this.prevSteps = -1;
+      this.stalledTicks = 0;
+    }
+
+    _settleBoot(error) {
+      const done = this._bootDone;
+      this._bootDone = null;
+      if (done) done(error);
+    }
+
+    // The stop sign during loading cancels the boot; a running guest is only paused.
+    _bootAbort() {
+      if (!this._bootDone) return;
+      this._killWorker();
+      this.status = "Cancelled - click Green Flag";
+      this._settleBoot(null);
+    }
+
+    _fail(msg) {
+      console.error("[AEoT error]", msg, this.errLog);
+      const booting = !!this._bootDone;
+      this._killWorker();
+      this.lastError = msg;
+      this.status = "ERR: " + msg.slice(0, 140);
+      if (booting) this._settleBoot(null);
+    }
+
+    _onWorker(m) {
+      if (m.type === "uart") {
+        const outputBuffer = findScratchList("Terminal.outputBuffer");
+        for (const b of m.bytes) {
           if (outputBuffer) outputBuffer.push(b);
           this._ingestByte(b);
         }
-        if (count < cap) break;
+      } else if (m.type === "frame") {
+        const screen = Scratch.vm && Scratch.vm.runtime.aetherScreen;
+        if (screen) screen.frame(m.rgba, m.width, m.height);
+      } else if (m.type === "state") {
+        this.steps = m.steps;
+        this._jitText = m.jit;
+        this._decText = m.dec;
+        if (m.halted) {
+          this.lastError = m.reason + (m.pc ? " @ " + m.pc : "");
+          this.status = ("HALT: " + this.lastError).slice(0, 140);
+        } else if (m.steps === this.prevSteps) {
+          if (++this.stalledTicks >= 15 && this.status === "Running") this.status = "Idle @ " + m.steps + (m.pc ? " (" + m.pc + ")" : "");
+        } else {
+          this.stalledTicks = 0;
+          if (this.status !== "Running") this.status = "Running";
+        }
+        this.prevSteps = m.steps;
+      } else if (m.type === "status") {
+        this.status = m.text;
+      } else if (m.type === "log") {
+        this._logErr(m.text);
+      } else if (m.type === "booted") {
+        this.ready = true;
+        this.splashScreen = false;
+        this.status = "Running";
+        this._settleBoot(null);
+      } else if (m.type === "bootError" || m.type === "crash") {
+        this._fail(m.text);
       }
     }
 
     _pushBytes(bytes) {
-      if (!this.ready || !this.core || !bytes.length) return;
-      const ptr = this.core._malloc(bytes.length);
-      if (!ptr) return;
-      try {
-        this.core.HEAPU8.set(bytes, ptr);
-        // wasm64: pointer arguments are i64/BigInt.
-        this.core._aeot_uart_push(BigInt(ptr), bytes.length);
-      } finally {
-        this.core._free(ptr);
-      }
-    }
-
-    _pcHex() {
-      if (typeof this.core._aeot_pc_lo === "function" && typeof this.core._aeot_pc_hi === "function") {
-        const lo = (this.core._aeot_pc_lo() >>> 0).toString(16).padStart(8, "0");
-        const hi = (this.core._aeot_pc_hi() >>> 0).toString(16);
-        return hi === "0" ? ("0x" + lo) : ("0x" + hi + lo);
-      }
-      return "";
-    }
-
-    _coreReason() {
-      if (typeof this.core._aeot_last_error === "function" && typeof this.core.UTF8ToString === "function") {
-        const ptr = Number(this.core._aeot_last_error());
-        if (ptr) return String(this.core.UTF8ToString(ptr) || "");
-      }
-      return "";
-    }
-
-    _callInit(maxSteps) {
-      this.core._aeot_init(BigInt(maxSteps));
-    }
-
-    // [[base, size], ...] from every memory@ node's "reg" (address-cells = size-cells = 2).
-    async _dtbMemory(file) {
-      const buf = await file.arrayBuffer();
-      const v = new DataView(buf);
-      if (v.getUint32(0) !== 0xd00dfeed) return [];
-      const str = (o) => { let s = ""; while (v.getUint8(o)) s += String.fromCharCode(v.getUint8(o++)); return s; };
-      const strings = v.getUint32(12), out = [];
-      let p = v.getUint32(8), node = "";
-      while (p + 4 <= v.byteLength) {
-        const tok = v.getUint32(p); p += 4;
-        if (tok === 1) { node = str(p); p += (node.length + 4) & ~3; }
-        else if (tok === 3) {
-          const len = v.getUint32(p), name = str(strings + v.getUint32(p + 4)); p += 8;
-          if (node.startsWith("memory") && name === "reg")
-            for (let o = p; o + 16 <= p + len; o += 16)
-              out.push([Number(v.getBigUint64(o)), Number(v.getBigUint64(o + 8))]);
-          p += (len + 3) & ~3;
-        } else if (tok === 9) break;
-      }
-      return out;
-    }
-
-    _callSetRamSize(bytes) {
-      return Number(this.core._aeot_set_ram_size(BigInt(bytes)));
-    }
-
-    _callLoadBlob(kind, ptr, len, paddr) {
-      // wasm64: pointer (data) and uint64_t (paddr) arguments are BigInt.
-      return Number(this.core._aeot_load_blob(kind, BigInt(ptr), len, BigInt(paddr)));
-    }
-
-    _callStep(budget) {
-      try { return Number(this.core._aeot_step(budget)); }
-      catch (e) { if (isBigIntErr(e)) return Number(this.core._aeot_step(BigInt(budget))); throw e; }
-    }
-
-    async _writeFileAt(kind, file, baseAddr, label, onProgress) {
-      if (!file) return;
-      const total = Number(file.size || 0);
-      if (!total) throw new Error("Empty boot blob: " + label);
-      const CHUNK = 4 * 1024 * 1024;
-      const bufLen = Math.min(total, CHUNK);
-      const ptr = this.core._malloc(bufLen);
-      if (!ptr) throw new Error("_malloc failed for " + bufLen + " bytes");
-      try {
-        for (let off = 0; off < total; off += CHUNK) {
-          const end = Math.min(off + CHUNK, total);
-          const len = end - off;
-          let chunk;
-          if (typeof file.slice === "function") {
-            chunk = new Uint8Array(await file.slice(off, end).arrayBuffer());
-          } else {
-            const all = new Uint8Array(await file.arrayBuffer());
-            chunk = all.subarray(off, end);
-          }
-          if (chunk.length !== len) throw new Error("Short read for " + label + " at 0x" + off.toString(16));
-          const heap = this.core.HEAPU8;
-          if (!heap || ptr + len > heap.byteLength) {
-            throw new Error("HEAPU8 out of bounds (" + len + " B @ " + ptr + ")");
-          }
-          heap.set(chunk, ptr);
-          const target = baseAddr + off;
-          const rc = this._callLoadBlob(kind, ptr, len, target);
-          if (rc !== 0) {
-            throw new Error("aeot_load_blob rc=" + rc + " (kind=" + kind + " @ 0x" + target.toString(16) + ")");
-          }
-          if (onProgress) onProgress(end, total);
-        }
-      } finally {
-        this.core._free(ptr);
-      }
-    }
-
-    _writeBytesAt(kind, bytes, baseAddr) {
-      if (!bytes.length) throw new Error("Empty boot blob for kind=" + kind);
-      const CHUNK = 4 * 1024 * 1024;
-      const bufLen = Math.min(bytes.length, CHUNK);
-      const ptr = this.core._malloc(bufLen);
-      if (!ptr) throw new Error("_malloc failed for " + bufLen + " bytes");
-      try {
-        for (let off = 0; off < bytes.length; off += CHUNK) {
-          const end = Math.min(off + CHUNK, bytes.length);
-          const len = end - off;
-          const heap = this.core.HEAPU8;
-          if (!heap || ptr + len > heap.byteLength) {
-            throw new Error("HEAPU8 out of bounds (" + len + " B @ " + ptr + ")");
-          }
-          heap.set(bytes.subarray(off, end), ptr);
-          const target = (baseAddr >>> 0) + off;
-          const rc = this._callLoadBlob(kind, ptr, len, target);
-          if (rc !== 0) {
-            throw new Error("aeot_load_blob rc=" + rc + " (kind=" + kind + " @ 0x" + target.toString(16) + ")");
-          }
-        }
-      } finally {
-        this.core._free(ptr);
-      }
+      if (!this.ready || !this.worker || !bytes.length) return;
+      this.worker.postMessage({ type: "input", bytes });
     }
 
     _storePickedFiles(files) {
@@ -451,153 +581,29 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB2AIzYAF+AGABfgF+YAF/AGAAAGADfn5+AX5gAX4Bf
         if (!this.picked.dtb) missing.push("aether.dtb");
         if (missing.length) throw new Error("Missing: " + missing.join(", "));
 
-        if (!(this.ready && this.core)) {
-          this.status = "1/6 Loading embedded Wasm core...";
-          const wasmBytes = b64ToBytes(EMBEDDED_WASM_B64);
-          const mod = { exports: {} };
-          const factory = new Function(
-            "module", "exports", "define", "require",
-            EMBEDDED_CORE_JS +
-              "\n;\nreturn (typeof createAEoTCore === 'function' ? createAEoTCore : " +
-              "(module && typeof module.exports === 'function' ? module.exports : " +
-              "(module && module.exports && typeof module.exports.default === 'function' ? module.exports.default : null)));"
-          );
-          const createMod = factory(mod, mod.exports, undefined, undefined);
-          if (typeof createMod !== "function") throw new Error("createAEoTCore not found");
-
-          const modPromise = new Promise((resolve, reject) => {
-            let settled = false;
-            const ok = (m) => { if (!settled) { settled = true; resolve(m); } };
-            const fail = (e) => { if (!settled) { settled = true; reject(e); } };
-            try {
-              const maybe = createMod({
-                noInitialRun: true,
-                instantiateWasm: (imports, receiveInstance) => {
-                  WebAssembly.instantiate(wasmBytes, imports)
-                    .then((res) => receiveInstance(res.instance, res.module))
-                    .catch((err) => fail(err));
-                  return {};
-                },
-                print: (msg) => console.log("[AEoT]", msg),
-                printErr: (msg) => this._logErr(msg),
-                onAbort: (what) => {
-                  const detail = (what !== undefined && what !== null && String(what) !== "undefined")
-                    ? String(what)
-                    : (this.errLog.join(" | ") || "unknown abort");
-                  console.error("[AEoT ABORT]", what, this.errLog);
-                  fail(new Error("ABORT: " + detail));
-                },
-              });
-              if (maybe && typeof maybe.then === "function") maybe.then(ok, fail);
-            } catch (e) { fail(e); }
-          });
-
-          this.core = await withTimeout(modPromise, 25000, "Wasm core init");
-          const required = [
-            "_aeot_init", "_aeot_set_ram_size", "_aeot_load_blob", "_aeot_step", "_aeot_steps",
-            "_aeot_uart_pop", "_aeot_uart_push", "_malloc", "_free",
-          ];
-          if (this.jitWanted && this.core._aeot_jit_set) this.core._aeot_jit_set(1);
-          if (this.decWanted && this.core._aeot_dec_set) this.core._aeot_dec_set(1);
-          const absent = required.filter((k) => typeof this.core[k] !== "function");
-          if (absent.length) throw new Error("Missing exports: " + absent.join(", "));
-          this._uartBufPtr = this.core._malloc(4096);
-          if (!this._uartBufPtr) throw new Error("_malloc(4096) failed for UART buffer");
-          this.ready = true;
-        }
-
-        this.status = "2/6 Initializing CPU & RAM...";
-        this._callInit(0);
-        this._fbSerial = 0;
-
-        let maxEnd = 0x40000000 + 0x10000000;
-        const bump = (base, size) => { if (size > 0) maxEnd = Math.max(maxEnd, base + size); };
-        bump(0x40000000, Number(this.picked.image.size || 0));
-        bump(0x48000000, Number(this.picked.dtb.size || 0));
-        if (this.picked.initrd) bump(0x49000000, Number(this.picked.initrd.size || 0));
-        if (this.picked.disk) bump(0x60000000, Number(this.picked.disk.size || 0));
-        // RAM the DTB declares above the disk (tools/add_ram.py) must be allocated too.
-        for (const [base, size] of await this._dtbMemory(this.picked.dtb)) bump(base, size);
-        const ramBytes = Math.max(0x10000000, Math.ceil((maxEnd - 0x40000000) / 0x1000) * 0x1000);
-        const ramRc = this._callSetRamSize(ramBytes);
-        if (ramRc !== 0) throw new Error("aeot_set_ram_size(" + ramBytes + ") rc=" + ramRc);
-        this.status = "2/6 Initializing CPU & RAM (" + Math.round(ramBytes / 1048576) + " MB)...";
-
-        this.status = "3/6 Loading Image @ 0x40000000...";
-        await this._writeFileAt(0, this.picked.image, 0x40000000, "Image");
-
-        this.status = "4/6 Loading DTB @ 0x48000000...";
-        await this._writeFileAt(1, this.picked.dtb, 0x48000000, "DTB");
-
-        if (this.picked.initrd) {
-          this.status = "5/6 Loading initrd @ 0x49000000...";
-          await this._writeFileAt(2, this.picked.initrd, 0x49000000, "initrd");
-        }
-
-        if (this.picked.disk) {
-          this.status = "6/6 Loading disk.bin @ 0x60000000... 0%";
-          await this._writeFileAt(3, this.picked.disk, 0x60000000, "disk.bin", (done, total) => {
-            const pct = Math.min(100, Math.floor((done * 100) / total));
-            this.status = "6/6 Loading disk.bin @ 0x60000000... " + pct + "%";
-          });
-        }
-
-        this.splashScreen = false;
-        this.status = "Running";
+        this.status = "1/6 Starting emulator thread...";
+        this._startWorker();
+        const wasm = b64ToBytes(EMBEDDED_WASM_B64);
+        await new Promise((resolve) => {
+          this._bootDone = resolve;
+          this.worker.postMessage({ type: "boot", wasm, files: this.picked, jit: !!this.jitWanted, dec: !!this.decWanted }, [wasm.buffer]);
+        });
       } catch (err) {
-        const msg = (err && err.message ? err.message : String(err))
-          + (this.errLog.length && !String(err).includes(this.errLog[this.errLog.length - 1]) ? " [" + this.errLog[this.errLog.length - 1] + "]" : "");
-        console.error("[AEoT boot error]", err, this.errLog);
-        this.lastError = msg;
-        this.status = "ERR: " + msg.slice(0, 140);
+        this._fail(err && err.message ? err.message : String(err));
       }
     }
 
     resetFiles() {
-      if (this.core && this._uartBufPtr) {
-        try { this.core._free(this._uartBufPtr); } catch (_) {}
-      }
-      this._uartBufPtr = 0;
+      this._bootAbort();
+      this._killWorker();
       this.picked = { image: null, dtb: null, initrd: null, disk: null };
-      this.ready = false;
-      this.core = null;
       this._resetTerminal();
       this.status = "Reset — click Green Flag";
     }
 
-    stepCycles(args) {
-      if (!this.ready || !this.core) return;
-      try {
-        const budget = Math.max(1, Math.floor(Number(args.CYCLES) || 1));
-        const code = this._callStep(budget);
-        this._drainUart();
-        this._drainScreen();
-        const curSteps = this.totalSteps();
-        const isHalted = (code === 2) || (typeof this.core._aeot_halted === "function" && this.core._aeot_halted() === 1);
-        if (isHalted) {
-          const r = this._coreReason() || "halted";
-          const pc = this._pcHex();
-          this.lastError = r + (pc ? " @ " + pc : "");
-          this.status = ("HALT: " + this.lastError).slice(0, 140);
-        } else if (curSteps === this.prevSteps) {
-          this.stalledTicks++;
-          if (this.stalledTicks >= 15 && this.status === "Running") {
-            const pc = this._pcHex();
-            this.status = "Idle @ " + curSteps + (pc ? " (" + pc + ")" : "");
-          }
-        } else {
-          this.stalledTicks = 0;
-          if (this.status !== "Running") this.status = "Running";
-        }
-        this.prevSteps = curSteps;
-      } catch (err) {
-        const msg = (err && err.message ? err.message : String(err))
-          + (this.errLog.length ? " [" + this.errLog[this.errLog.length - 1] + "]" : "");
-        console.error("[AEoT step error]", err, this.errLog);
-        this.lastError = msg;
-        this.status = "ERR: " + msg.slice(0, 140);
-        this.ready = false;
-      }
+    // The worker runs continuously; this block only keeps it running. CYCLES is ignored.
+    stepCycles() {
+      if (this.ready && this.worker) this.worker.postMessage({ type: "step" });
     }
 
     uartDirty() { return this.dirty; }
@@ -627,39 +633,29 @@ const EMBEDDED_WASM_B64 = "AGFzbQEAAAAB2AIzYAF+AGABfgF+YAF/AGAAAGADfn5+AX5gAX4Bf
       this._pushBytes(bytes);
     }
 
-    // Experimental JIT (0.3.2). Off by default; the choice is kept across core reloads.
+    // Experimental JIT (0.3.2). Off by default; the choice is kept across reboots.
     setJit(args) {
       this.jitWanted = String(args.STATE).toLowerCase() === "on";
-      if (this.core && this.core._aeot_jit_set) this.core._aeot_jit_set(this.jitWanted ? 1 : 0);
+      if (this.worker) this.worker.postMessage({ type: "jit", on: this.jitWanted });
     }
 
     // Experimental decoded-block cache. Off by default; the choice is kept across core reloads.
     setDec(args) {
       this.decWanted = String(args.STATE).toLowerCase() === "on";
-      if (this.core && this.core._aeot_dec_set) this.core._aeot_dec_set(this.decWanted ? 1 : 0);
+      if (this.worker) this.worker.postMessage({ type: "dec", on: this.decWanted });
     }
 
     decInfo() {
-      const c = this.core;
-      if (!c) return this.decWanted ? "on (core not loaded)" : "off";
-      if (!c._aeot_dec_set) return "this core has no decode cache: rebuild it";
-      return `${c._aeot_dec_on() ? "on" : "off"}, ${c._aeot_dec_share()}% of instructions`;
+      if (!this.ready) return this.decWanted ? "on (core not loaded)" : "off";
+      return this._decText || "";
     }
 
     jitInfo() {
-      const c = this.core;
-      if (!c) return this.jitWanted ? "on (core not loaded)" : "off";
-      if (!c._aeot_jit_set) return "this core has no JIT: rebuild it";
-      return `${c._aeot_jit_on() ? "on" : "off"}, ${c._aeot_jit_blocks()} blocks, ${c._aeot_jit_share()}% of instructions`;
+      if (!this.ready) return this.jitWanted ? "on (core not loaded)" : "off";
+      return this._jitText;
     }
 
-    totalSteps() {
-      if (!this.ready || !this.core) return 0;
-      if (typeof this.core._aeot_steps_lo === "function" && typeof this.core._aeot_steps_hi === "function") {
-        return (this.core._aeot_steps_hi() >>> 0) * 4294967296 + (this.core._aeot_steps_lo() >>> 0);
-      }
-      return Number(this.core._aeot_steps()) || 0;
-    }
+    totalSteps() { return this.ready ? this.steps : 0; }
 
     getInfo() {
       return {
