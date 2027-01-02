@@ -1,0 +1,14 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Aether Lite's colours over the upstream page's CSS variables. */
+:root, :root[data-theme], .dark, .light {
+	--color-bg: light-dark(#eef0ff, #080a1c) !important;
+	--color-surface: light-dark(#e4e4fc, #111332) !important;
+	--color-line: light-dark(#d2d0f2, #23264d) !important;
+	--color-line-strong: light-dark(#b9b4ec, #363a70) !important;
+	--color-accent: light-dark(#5a46d6, #8f86ff) !important;
+	--color-ok: light-dark(#4f3fc8, #8f86ff) !important;
+}
+#aether-credit { position: fixed; left: 10px; bottom: 6px; z-index: 5; font: 11px/1.4 system-ui, sans-serif; opacity: .6; pointer-events: auto; }
+#aether-credit a { color: inherit; }
+.android-brand, .android-brand span { font-size: 0 !important; }
+.android-brand::after { content: "Aether Lite"; font: 700 30px/1 system-ui, sans-serif; color: var(--color-fg); }
